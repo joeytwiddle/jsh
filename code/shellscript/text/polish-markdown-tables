@@ -68,6 +68,8 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
+from bisect import bisect_left, bisect_right
 from functools import lru_cache
 
 
@@ -77,11 +79,12 @@ from functools import lru_cache
 
 @lru_cache(maxsize=None)
 def wrap(text: str, width: int) -> list[str]:
-    """Greedy word-wrap `text` into lines of at most `width` characters.
+    """Greedy word-wrap `text` into lines of at most `width` terminal columns.
 
     A word longer than `width` is hard-broken into chunks of `width - 1`
-    characters plus a trailing '-'; the final chunk carries no hyphen.  This
-    guarantees every returned line is <= width.
+    columns (on cluster boundaries) plus a trailing '-'; the final chunk
+    carries no hyphen.  This guarantees every returned line is <= width,
+    unless a single cluster is wider than the chunk.
     """
     if width < 1:
         return [text]
@@ -93,9 +96,9 @@ def wrap(text: str, width: int) -> list[str]:
     lines: list[str] = []
     cur = ""
     for word in words:
-        if len(word) <= width:
+        if _width(word) <= width:
             if cur:
-                if len(cur) + 1 + len(word) <= width:
+                if _width(cur) + 1 + _width(word) <= width:
                     cur += " " + word
                     continue
                 lines.append(cur)
@@ -105,9 +108,10 @@ def wrap(text: str, width: int) -> list[str]:
         if cur:
             lines.append(cur)
             cur = ""
-        while len(word) > width:
-            lines.append(word[:chunk] + hyphen)
-            word = word[chunk:]
+        while _width(word) > width:
+            cut = _safe_cut(word, 0, len(word), chunk, ())
+            lines.append(word[:cut] + hyphen)
+            word = word[cut:]
         cur = word
     if cur:
         lines.append(cur)
@@ -116,6 +120,96 @@ def wrap(text: str, width: int) -> list[str]:
 
 def lines(text: str, width: int) -> int:
     return len(_wrap_cell(text, width))
+
+
+# ---------------------------------------------------------------------------
+# Display width (terminal columns)
+# ---------------------------------------------------------------------------
+
+_ZWJ, _VS15, _VS16, _KEYCAP = "\u200d", "\ufe0e", "\ufe0f", "\u20e3"
+
+
+def _width(s: str) -> int:
+    """Terminal columns occupied by `s`.
+
+    Approximates a Western-locale terminal: East Asian Wide/Fullwidth and emoji presentation count 2, combining
+    marks and joiners 0, everything else 1.  No emoji-sequence data in the stdlib; tabs/controls are unsupported.
+    """
+    if s.isascii():
+        return len(s)
+    return _layout(s)[0][-1]
+
+
+@lru_cache(maxsize=None)
+def _layout(s: str) -> tuple:
+    """Return (prefix, ends): prefix[i] is the width of s[:i] (exact at cluster boundaries), ends the cluster end
+    offsets."""
+    n = len(s)
+    if s.isascii():
+        return range(n + 1), range(1, n + 1)
+    prefix = [0] * (n + 1)
+    ends: list = []
+    col = 0
+    i = 0
+    while i < n:
+        start = i
+        w, i = _cluster(s, i)
+        for k in range(start + 1, i + 1):
+            prefix[k] = col + w
+        col += w
+        ends.append(i)
+    return prefix, ends
+
+
+def _cluster(s: str, i: int) -> tuple:
+    """Return (width, end) of the grapheme-ish cluster of `s` starting at offset `i`."""
+    n = len(s)
+    c = s[i]
+    j = i + 1
+    base = unicodedata.category(c)[0]
+    if "\U0001f1e6" <= c <= "\U0001f1ff":  # regional indicator pair = flag
+        if j < n and "\U0001f1e6" <= s[j] <= "\U0001f1ff":
+            w, j = 2, j + 1
+        else:
+            w = 1
+    elif c in "0123456789#*" and s.startswith(_KEYCAP, j + s.startswith(_VS16, j)):  # keycap
+        w, j = 2, j + s.startswith(_VS16, j) + 1
+    elif _is_zero_width(c):
+        w = 0
+    else:
+        w = 2 if unicodedata.east_asian_width(c) in "WF" else 1
+    while j < n:
+        d = s[j]
+        if d == _VS16:
+            if base in "SP":
+                w = 2
+        elif d == _VS15:
+            if base in "SP":
+                w = 1
+        elif d == _ZWJ:
+            j += 1
+            if j < n and (unicodedata.east_asian_width(s[j]) in "WF" or unicodedata.category(s[j])[0] == "S"):
+                j += 1  # joined: adds no width
+            continue
+        elif not ("\U0001f3fb" <= d <= "\U0001f3ff" or _is_zero_width(d)):  # skin tones and marks join
+            break
+        j += 1
+    return w, j
+
+
+def _is_zero_width(c: str) -> bool:
+    return unicodedata.category(c) in ("Mn", "Me", "Cf") or "\u1160" <= c <= "\u11ff" or "\ud7b0" <= c <= "\ud7ff"
+
+
+def _widest_cluster(s: str) -> int:
+    if s.isascii():
+        return 1 if s else 0
+    prefix, ends = _layout(s)
+    widest = prev = 0
+    for e in ends:
+        widest = max(widest, prefix[e] - prefix[prev])
+        prev = e
+    return widest
 
 
 # ---------------------------------------------------------------------------
@@ -179,13 +273,14 @@ def _wrap_offsets(text: str, width: int, spans: list) -> list:
     """
     chunk = max(1, width - 1)
     hyphen = "-" if width >= 2 else ""
+    prefix = _layout(text)[0]
     out: list = []
     cur = None  # (start, end)
     for m in re.finditer(r"[^ ]+", text):
         ws, we = m.start(), m.end()
-        if we - ws <= width:
+        if prefix[we] - prefix[ws] <= width:
             if cur is not None:
-                if we - cur[0] <= width:
+                if prefix[we] - prefix[cur[0]] <= width:
                     cur = (cur[0], we)
                     continue
                 out.append((cur[0], cur[1], ""))
@@ -193,24 +288,37 @@ def _wrap_offsets(text: str, width: int, spans: list) -> list:
             continue
         if cur is not None:
             out.append((cur[0], cur[1], ""))
-        while we - ws > width:
-            cut = _safe_cut(ws, ws + chunk, we, spans)
+        while prefix[we] - prefix[ws] > width:
+            cut = _safe_cut(text, ws, we, chunk, spans)
             out.append((ws, cut, hyphen))
             ws = cut
-        cur = (ws, we)
+        cur = (ws, we) if ws < we else None
     if cur is not None:
         out.append((cur[0], cur[1], ""))
     return out or [(0, 0, "")]
 
 
-def _safe_cut(lo: int, cut: int, hi: int, spans: list) -> int:
-    """Move a hard-break position so it never leaves a line holding only an opening or closing marker."""
-    for a, b, c, d in spans:
-        if a < cut <= b:  # inside or just after an opener
-            return a if a > lo else min(hi, b + 1)
-        if c <= cut < d:  # just before or inside a closer
-            return c - 1 if c - 1 > lo else d
-    return cut
+def _safe_cut(text: str, lo: int, hi: int, chunk: int, spans) -> int:
+    """Pick where to hard-break text[lo:hi]: a cluster boundary never inside or next to a marker of `spans`.
+
+    Takes the furthest such boundary whose segment fits `chunk` columns, else the nearest one beyond (overflow).
+    Always returns an offset in (lo, hi].
+    """
+    prefix, ends = _layout(text)
+    first = bisect_right(ends, lo)
+    last = bisect_left(ends, hi)
+    fit = min(last, bisect_right(ends, bisect_right(prefix, prefix[lo] + chunk) - 1))
+    for k in range(fit - 1, first - 1, -1):
+        if _marker_safe(ends[k], spans):
+            return ends[k]
+    for k in range(max(fit, first), last):
+        if _marker_safe(ends[k], spans):
+            return ends[k]
+    return hi
+
+
+def _marker_safe(cut: int, spans) -> bool:
+    return not any(a < cut <= b or c <= cut < d for a, b, c, d in spans)
 
 
 @lru_cache(maxsize=None)
@@ -221,9 +329,10 @@ def _wrap_cell(text: str, width: int) -> tuple:
     `width` (keeping borders aligned) and a cell that fits is never touched. A column too narrow for the markers
     falls back to plain wrap().
     """
-    if len(text) <= width or width < 1:
+    if _width(text) <= width or width < 1:
         return (text,)
     spans = _find_spans(text)
+    least = 2 if width >= 2 else 1  # below 2, hard breaks lose their '-' and --undo can't rejoin them
     eff = width
     while True:
         rendered = []
@@ -231,12 +340,12 @@ def _wrap_cell(text: str, width: int) -> tuple:
             reopen = "".join(text[a:b] for a, b, c, _ in spans if b <= start and c >= start and a < start)
             close = "".join(text[c:d] for a, b, c, d in reversed(spans) if b <= end and c >= end)
             rendered.append(reopen + text[start:end] + hyphen + close)
-        over = max(len(line) for line in rendered) - width
+        over = max(_width(line) for line in rendered) - width
         if over <= 0:
             return tuple(rendered)
-        if eff == 1:
+        if eff <= least:
             return tuple(wrap(text, width))
-        eff = max(1, eff - over)
+        eff = max(least, eff - over)
 
 
 # ---------------------------------------------------------------------------
@@ -375,7 +484,7 @@ def strategy_naive(cells, mins, sats, budget):
 
 
 def strategy_weighted(cells, mins, sats, budget):
-    weights = [math.log(1 + sum(len(c) for c in col)) for col in cells]
+    weights = [math.log(1 + sum(_width(c) for c in col)) for col in cells]
     denom = sum(weights) or 1.0
     avail = budget - sum(mins)
     if avail <= 0:
@@ -639,11 +748,13 @@ def render_box(cells, widths, aligns, padding, chars, color):
 
 
 def _align(s: str, width: int, align: str) -> str:
+    gap = max(0, width - _width(s))
     if align == "right":
-        return s.rjust(width)
+        return " " * gap + s
     if align == "center":
-        return s.center(width)
-    return s.ljust(width)
+        left = gap // 2 + (gap & width & 1)  # same split as str.center
+        return " " * left + s + " " * (gap - left)
+    return s + " " * gap
 
 
 def _dashes(width: int, align: str) -> str:
@@ -675,8 +786,11 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
     row_count = len(norm)
     cells = [[norm[r][j] for r in range(row_count)] for j in range(n)]
 
-    sats = [max(1, max(len(c) for c in col)) for col in cells]
-    mins = [max(1, min(min_col_width, sats[j])) for j in range(n)]
+    sats = [max(1, max(_width(c) for c in col)) for col in cells]
+    # a column can't go narrower than its widest cluster (+1 so a 2-wide one can still hard-break with a '-')
+    floors = [max(_widest_cluster(c) for c in col) for col in cells]
+    floors = [min(f + 1, sats[j]) if f >= 2 else f for j, f in enumerate(floors)]
+    mins = [max(1, min(min_col_width, sats[j]), floors[j]) for j in range(n)]
 
     padding = 1 if pad else 0
 
@@ -686,7 +800,7 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
         overhead = (n + 1) + 2 * n * padding
         budget = target - overhead
         if budget < sum(mins):
-            mins = [1] * n
+            mins = [max(1, f) for f in floors]
         if budget < sum(mins):
             widths = list(mins)
         else:
@@ -950,7 +1064,7 @@ def _parse_box_block(block):
 
 def _render_standard(cells):
     n = len(cells)
-    widths = [max(1, max(len(c) for c in col)) for col in cells]
+    widths = [max(1, max(_width(c) for c in col)) for col in cells]
     return render_gfm(cells, widths, ["left"] * n, 1, False, wrap_cells=False)
 
 
