@@ -9,13 +9,17 @@ default) runs before any polish so previously-formatted box tables can be
 re-polished; --no-auto-undo disables this.
 
 Presets:
-    --polish   padding on, wrapping on, border=line  (default; pretty,
-               breaks markdown)
+    --polish   padding on, wrapping on, border=line, --rewrap-text
+               (default; pretty, breaks markdown)
     --pad      padding on, wrapping off, border=none (legal markdown)
+    --no-polish  change nothing; enable options one by one.  Any table
+               option formats tables, from no padding, no wrapping and
+               border=none.
 
 Table toggles (override the preset defaults):
     --pad-table-columns / --no-pad-table-columns
     --wrap-table-cells  / --no-wrap-table-cells
+    --rewrap-table-cells  --auto-undo then --wrap-table-cells (as --polish)
 
 Border style (overrides the preset's border choice):
     -b, --border {none,normal,ascii,line}
@@ -30,8 +34,11 @@ Table styling (box borders; on/off flags also have a --no- form):
     --auto-align-numbers (on)   right-align mostly-numeric `---` columns
 
 Text (works in both normal and --undo mode):
-    --wrap-text     reflow text paragraphs to target width
     --unwrap-text   join paragraph lines into single lines
+    --wrap-text     reflow text paragraphs to target width (joins first)
+    --rewrap-text   both, in that order (default for --polish)
+    Naming one replaces the preset's choice; --no-wrap-text or
+    --no-unwrap-text removes one step.
 
 Usage:
     polish-markdown-tables [options] [FILE]
@@ -49,12 +56,14 @@ Usage:
                        in the input untouched.
 
     Presets:
-      --polish   Enable padding + wrapping + borders (line). Default.
+      --polish   Enable padding + wrapping + borders (line) + --rewrap-text. Default.
       --pad      Enable padding only (GFM, no borders, no wrapping).
+      --no-polish  Change nothing until other options enable it.
 
     Table toggles (override preset defaults):
       --pad-table-columns / --no-pad-table-columns
       --wrap-table-cells  / --no-wrap-table-cells
+      --rewrap-table-cells
 
     -b, --border {none,normal,ascii,line}
                        Border style: none/normal (GFM), ascii (+,-,|),
@@ -64,8 +73,9 @@ Usage:
                        ANSI color mode (bold header, dim borders/delimiter).
                        auto: color iff stdout is a TTY, honoring NO_COLOR,
                        CLICOLOR, CLICOLOR_FORCE.
-    --wrap-text         Wrap text paragraphs to target width (GFM rules)
     --unwrap-text       Unwrap text paragraphs to single lines
+    --wrap-text         Wrap text paragraphs to target width (GFM rules)
+    --rewrap-text       Unwrap, then wrap
     --debug             Print per-table widths/heights to stderr
 """
 
@@ -930,11 +940,11 @@ def _is_bold(cell: str) -> bool:
 def process(text: str, target: int, strategy: str, beam_width: int,
             min_col_width: int, debug: bool, border: str, color: bool,
             pad: bool, wrap_cells: bool, wrap_text: bool,
-            unwrap_text: bool, style: TableStyle = TableStyle()) -> str:
+            unwrap_text: bool, style: TableStyle = TableStyle(), tables: bool = True) -> str:
     lines = text.split("\n")
-    out: list[str] = []
+    i = _front_matter_end(lines)
+    out: list[str] = lines[:i]
     fence = None  # (char, min_count)
-    i = 0
     while i < len(lines):
         line = lines[i]
         if fence is not None:
@@ -949,7 +959,7 @@ def process(text: str, target: int, strategy: str, beam_width: int,
             out.append(line)
             i += 1
             continue
-        if looks_like_row(line) and i + 1 < len(lines) and looks_like_row(lines[i + 1]):
+        if tables and looks_like_row(line) and i + 1 < len(lines) and looks_like_row(lines[i + 1]):
             block = [line, lines[i + 1]]
             j = i + 2
             while j < len(lines) and looks_like_row(lines[j]):
@@ -986,6 +996,15 @@ def _is_closing_fence(line: str, fence) -> bool:
     if not m:
         return False
     return len(m.group("f")) >= count
+
+
+def _front_matter_end(lines: list[str]) -> int:
+    """Index just past a leading YAML front matter block, or 0."""
+    if lines and lines[0].rstrip() == "---":
+        for j in range(1, len(lines)):
+            if lines[j].rstrip() in ("---", "..."):
+                return j + 1
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -1032,22 +1051,51 @@ def _is_paragraph_boundary(line: str, lines: list[str], j: int) -> bool:
         return True
     if _is_box_line(line):
         return True
-    if looks_like_row(line) and j + 1 < len(lines) and looks_like_row(lines[j + 1]):
+    if line.lstrip().startswith("<"):  # HTML block
+        return True
+    if _LINK_REF_RE.match(line):
+        return True
+    if looks_like_row(line) and any(0 <= k < len(lines) and looks_like_row(lines[k]) for k in (j - 1, j + 1)):
         return True
     return False
 
 
+_LINK_REF_RE = re.compile(r"\s{0,3}\[[^\]]+\]:\s")
+
+
 def _collect_paragraph(lines: list[str], start: int) -> tuple[list[str], int]:
-    """A list item starts a paragraph that runs on through its continuation lines."""
+    """A list item starts a paragraph that runs on through its continuation lines; a hard line break ends one, and
+    an indented code block is not one."""
+    if _is_indented_code(lines, start):
+        return [], start
     para = []
     j = start
     if _is_list_item(lines[j]) and not _is_thematic_break(lines[j]):
         para.append(lines[j])
         j += 1
-    while j < len(lines) and not _is_paragraph_boundary(lines[j], lines, j):
+    while (j < len(lines) and not (para and _ends_with_hard_break(para[-1]))
+           and not _is_paragraph_boundary(lines[j], lines, j)):
         para.append(lines[j])
         j += 1
     return para, j
+
+
+def _is_indented_code(lines: list[str], i: int) -> bool:
+    """Indented 4+ spaces, unless the nearest less-indented line above is in a list (a continuation paragraph)."""
+    if _indent(lines[i]) < 4:
+        return False
+    for prev in reversed(lines[:i]):
+        if prev.strip() and _indent(prev) < 4:
+            return not (_is_list_item(prev) or _indent(prev) > 0)
+    return True
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _ends_with_hard_break(line: str) -> bool:
+    return line.endswith("  ") or (len(line) - len(line.rstrip("\\"))) % 2 == 1
 
 
 def _reflow_paragraph(para: list[str], target: int, wrap_text: bool,
@@ -1058,10 +1106,30 @@ def _reflow_paragraph(para: list[str], target: int, wrap_text: bool,
     lead = m.group(0) if m and not _is_thematic_break(first) else first[:len(first) - len(first.lstrip())]
     hang = " " * len(lead)
     text = " ".join(line.strip() for line in [first[len(lead):]] + para[1:])
+    tail = "  " if para[-1].endswith("  ") else ""  # hard line break
     if unwrap_text:
-        return [lead + text]
-    out = wrap(text, max(1, target - len(lead))) or [""]
+        return [lead + text + tail]
+    out = list(wrap(text, max(1, target - len(lead)))) or [""]  # copy: wrap() is cached
+    # a wrapped line must not start a new block (list item, heading, quote ...), so pull its first word up
+    k = 1
+    while k < len(out):
+        if _starts_block(out[k]):
+            first, _, rest = out[k].partition(" ")
+            out[k - 1] += " " + first
+            if rest:
+                out[k] = rest
+                continue
+            del out[k]
+            continue
+        k += 1
+    out[-1] += tail
     return [lead + out[0]] + [hang + line for line in out[1:]]
+
+
+def _starts_block(line: str) -> bool:
+    return (_is_list_item(line) or _is_thematic_break(line) or bool(_is_fence_open(line))
+            or line.startswith(("#", ">", "<", "+", "|", "\u2502", "\u2551")) or bool(_LINK_REF_RE.match(line))
+            or bool(re.fullmatch(r"=+\s*", line)))
 
 
 # ---------------------------------------------------------------------------
@@ -1214,9 +1282,9 @@ def _render_standard(cells, eq_after):
 
 def process_undo(text, target=80, wrap_text=False, unwrap_text=False, style=TableStyle()):
     lines = text.split("\n")
-    out = []
+    i = _front_matter_end(lines)
+    out = lines[:i]
     fence = None
-    i = 0
     while i < len(lines):
         line = lines[i]
         if fence is not None:
@@ -1312,16 +1380,18 @@ def main(argv=None) -> int:
                         help="convert box-drawing tables back to plain markdown "
                              "(combine with --wrap-text or --unwrap-text for prose)")
     parser.add_argument("--auto-undo", action=argparse.BooleanOptionalAction,
-                        default=True,
+                        default=None,
                         help="before polishing, auto-convert any box-drawing "
                              "tables in the input back to plain markdown so they "
-                             "can be re-formatted (default: on). Use "
-                             "--no-auto-undo to leave box tables untouched.")
+                             "can be re-formatted (default: on, unless tables are "
+                             "left alone). Use --no-auto-undo to leave box tables untouched.")
 
     presets = parser.add_argument_group("presets")
-    presets.add_argument("--polish", action="store_true",
-                         help="padding on, wrapping on, borders on (line); "
-                              "breaks markdown but pretty (default)")
+    presets.add_argument("--polish", action=argparse.BooleanOptionalAction, default=None,
+                         help="padding on, wrapping on, borders on (line), text rewrapped; "
+                              "breaks markdown but pretty (default). --no-polish changes "
+                              "nothing until you enable options: any table option formats "
+                              "tables from no padding, no wrapping, GFM borders")
     presets.add_argument("--pad", action="store_true",
                          help="padding on, wrapping off, borders off; "
                               "produces legal markdown")
@@ -1333,6 +1403,9 @@ def main(argv=None) -> int:
     toggles.add_argument("--wrap-table-cells", action=argparse.BooleanOptionalAction,
                          default=None,
                          help="force cell word-wrapping on or off (off = saturated widths)")
+    toggles.add_argument("--rewrap-table-cells", action="store_true",
+                         help="--auto-undo then --wrap-table-cells: rejoin the lines of already-polished "
+                              "cells, then wrap them again (what --polish does)")
 
     parser.add_argument("-b", "--border",
                         choices=["none", "normal", "ascii", "line"],
@@ -1369,13 +1442,14 @@ def main(argv=None) -> int:
                              "auto: color iff stdout is a TTY, honoring NO_COLOR / "
                              "CLICOLOR / CLICOLOR_FORCE")
 
-    text_group = parser.add_mutually_exclusive_group()
-    text_group.add_argument("--wrap-text", action="store_true",
-                            help="reflow text paragraphs to target width "
-                                 "(GFM paragraph rules; box tables are left intact)")
-    text_group.add_argument("--unwrap-text", action="store_true",
-                            help="join text paragraph lines into single lines "
-                                 "(box tables are left intact)")
+    parser.add_argument("--unwrap-text", action=argparse.BooleanOptionalAction, default=None,
+                        help="join text paragraph lines into single lines "
+                             "(box tables are left intact)")
+    parser.add_argument("--wrap-text", action=argparse.BooleanOptionalAction, default=None,
+                        help="reflow text paragraphs to target width, joining their lines first "
+                             "(GFM paragraph rules; box tables are left intact)")
+    parser.add_argument("--rewrap-text", action="store_true",
+                        help="--unwrap-text then --wrap-text (default for --polish)")
 
     parser.add_argument("--debug", action="store_true",
                         help="print per-table widths/heights for all strategies to stderr")
@@ -1387,19 +1461,31 @@ def main(argv=None) -> int:
     if args.min_col_width < 1:
         parser.error("--min-col-width must be >= 1")
 
-    if args.polish and args.pad:
-        # polish is a superset; treat as --polish
-        pass
-
-    if args.polish:
-        pad, wrap, border_default = True, True, "line"
-    elif args.pad:
-        pad, wrap, border_default = True, False, "none"
+    # --polish wins over --pad
+    tables = True
+    if args.polish is False:
+        pad, wrap, border_default, text_steps = False, False, "none", set()
+        tables = args.rewrap_table_cells or any(
+            v is not None for v in (args.pad_table_columns, args.wrap_table_cells, args.border))
+    elif args.pad and not args.polish:
+        pad, wrap, border_default, text_steps = True, False, "none", set()
     else:
-        pad, wrap, border_default = True, True, "line"
+        pad, wrap, border_default, text_steps = True, True, "line", {"unwrap", "wrap"}
+    # naming a text step replaces the preset's; --no-* removes one
+    named = {"unwrap": args.unwrap_text, "wrap": args.wrap_text}
+    if args.rewrap_text:
+        text_steps = {"unwrap", "wrap"}
+    elif args.undo or True in named.values():
+        text_steps = {k for k, v in named.items() if v}
+    text_steps -= {k for k, v in named.items() if v is False}
+    wrap_text = "wrap" in text_steps
+    unwrap = text_steps == {"unwrap"}  # wrapping joins the lines anyway
+    auto_undo = tables if args.auto_undo is None else args.auto_undo
 
     if args.pad_table_columns is not None:
         pad = args.pad_table_columns
+    if args.rewrap_table_cells:
+        wrap = True
     if args.wrap_table_cells is not None:
         wrap = args.wrap_table_cells
     border = args.border if args.border is not None else border_default
@@ -1419,15 +1505,15 @@ def main(argv=None) -> int:
                        args.double_outer_border, args.rounded_corners, args.double_right_cols,
                        args.auto_double_bold_cols, args.auto_align_numbers)
     if args.undo:
-        result = process_undo(text, target, args.wrap_text, args.unwrap_text, style)
+        result = process_undo(text, target, wrap_text, unwrap, style)
     else:
-        if args.auto_undo:
+        if auto_undo:
             # Pre-process: convert any box tables back to plain markdown so the
             # normal table detection can re-polish them.
             text = process_undo(text, target, False, False, style)
         result = process(text, target, args.strategy, args.beam_width,
                          args.min_col_width, args.debug, border, color,
-                         pad, wrap, args.wrap_text, args.unwrap_text, style)
+                         pad, wrap, wrap_text, unwrap, style, tables)
     sys.stdout.write(result)
     return 0
 
