@@ -888,11 +888,11 @@ def _is_closing_fence(line: str, fence) -> bool:
 # Paragraph helpers (--wrap-text / --unwrap-text)
 # ---------------------------------------------------------------------------
 
+_LIST_MARKER_RE = re.compile(r"\s*(?:[-*+]|\d+[.)])[ \t]+")
+
+
 def _is_list_item(line: str) -> bool:
-    s = line.lstrip()
-    if len(s) >= 2 and s[0] in "-*+" and s[1] in " \t":
-        return True
-    return bool(re.match(r"\d+[.)]\s", s))
+    return bool(_LIST_MARKER_RE.match(line))
 
 
 def _is_thematic_break(line: str) -> bool:
@@ -934,8 +934,12 @@ def _is_paragraph_boundary(line: str, lines: list[str], j: int) -> bool:
 
 
 def _collect_paragraph(lines: list[str], start: int) -> tuple[list[str], int]:
+    """A list item starts a paragraph that runs on through its continuation lines."""
     para = []
     j = start
+    if _is_list_item(lines[j]) and not _is_thematic_break(lines[j]):
+        para.append(lines[j])
+        j += 1
     while j < len(lines) and not _is_paragraph_boundary(lines[j], lines, j):
         para.append(lines[j])
         j += 1
@@ -944,10 +948,16 @@ def _collect_paragraph(lines: list[str], start: int) -> tuple[list[str], int]:
 
 def _reflow_paragraph(para: list[str], target: int, wrap_text: bool,
                       unwrap_text: bool) -> list[str]:
-    text = " ".join(line.strip() for line in para)
+    """Keeps the first line's indent and list marker, and hangs wrapped lines under the text."""
+    first = para[0]
+    m = _LIST_MARKER_RE.match(first)
+    lead = m.group(0) if m and not _is_thematic_break(first) else first[:len(first) - len(first.lstrip())]
+    hang = " " * len(lead)
+    text = " ".join(line.strip() for line in [first[len(lead):]] + para[1:])
     if unwrap_text:
-        return [text]
-    return wrap(text, target)
+        return [lead + text]
+    out = wrap(text, max(1, target - len(lead))) or [""]
+    return [lead + out[0]] + [hang + line for line in out[1:]]
 
 
 # ---------------------------------------------------------------------------
