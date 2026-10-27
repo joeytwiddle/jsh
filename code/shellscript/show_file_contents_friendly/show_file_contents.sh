@@ -88,8 +88,8 @@ elif [ -z "$SHOW_FILE_CONTENTS_SKIP_MARKDOWN_TABLE_FORMATTING" ] && is_markdown 
 then
     # glow renders Markdown tables better than bat does
     # (mdcat also formats tables, but it does not wrap text in cells)
-    if command -v polish-markdown-tables >/dev/null 2>&1
-    then polish-markdown-tables "$filename" | bat --plain --language=markdown
+    if command -v polish-markdown >/dev/null 2>&1
+    then polish-markdown "$filename" | bat --plain --language=markdown
     elif which glow >/dev/null 2>&1
     then CLICOLOR_FORCE=1 glow -w $COLUMNS -s dark "$filename" | less -REX
     else SHOW_FILE_CONTENTS_SKIP_MARKDOWN_TABLE_FORMATTING=1 "$0" "$@"
