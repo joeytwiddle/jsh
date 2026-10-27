@@ -20,6 +20,14 @@ Table toggles (override the preset defaults):
 Border style (overrides the preset's border choice):
     -b, --border {none,normal,ascii,line}
 
+Table styling (box borders; on/off flags also have a --no- form):
+    --double-header-top      --double-header-bottom (on)
+    --double-header-columns  double vertical lines on the header row
+    --double-equals-rows (on)   a `|===|===|` row draws a double line
+    --double-outer-border    --rounded-corners
+    --double-right-cols LIST    e.g. 1,3-4
+    --auto-double-bold-cols (on)   double right line on all-bold columns
+
 Text (works in both normal and --undo mode):
     --wrap-text     reflow text paragraphs to target width
     --unwrap-text   join paragraph lines into single lines
@@ -69,6 +77,7 @@ import re
 import subprocess
 import sys
 import unicodedata
+from dataclasses import dataclass
 from bisect import bisect_left, bisect_right
 from functools import lru_cache
 
@@ -666,22 +675,53 @@ def resolve_color(mode: str) -> bool:
     return True
 
 
-BOX_CHARS = {
-    "line": {
-        "tl": "\u250c", "tm": "\u252c", "tr": "\u2510",
-        "ml": "\u251c", "mm": "\u253c", "mr": "\u2524",
-        "bl": "\u2514", "bm": "\u2534", "br": "\u2518",
-        "h": "\u2500", "v": "\u2502",
-    },
-    "ascii": {
-        "tl": "+", "tm": "+", "tr": "+",
-        "ml": "+", "mm": "+", "mr": "+",
-        "bl": "+", "bm": "+", "br": "+",
-        "h": "-", "v": "|",
-    },
-}
+@dataclass(frozen=True)
+class TableStyle:
+    """Which box lines are double (or corners rounded). Columns are 0-based."""
+    header_top: bool = False
+    header_bottom: bool = True
+    header_columns: bool = False
+    equals_rows: bool = True
+    outer: bool = False
+    rounded: bool = False
+    right_cols: frozenset = frozenset()
+    auto_bold_cols: bool = True
 
-def render_gfm(cells, widths, aligns, padding, color, wrap_cells=True):
+
+# Junctions in reading order (top-left .. bottom-right), keyed by (horizontal double, vertical double).
+_LINE_JUNCTIONS = {
+    (False, False): "\u250c\u252c\u2510\u251c\u253c\u2524\u2514\u2534\u2518",
+    (True, False): "\u2552\u2564\u2555\u255e\u256a\u2561\u2558\u2567\u255b",
+    (False, True): "\u2553\u2565\u2556\u255f\u256b\u2562\u2559\u2568\u255c",
+    (True, True): "\u2554\u2566\u2557\u2560\u256c\u2563\u255a\u2569\u255d",
+}
+_ROUNDED = {0: "\u256d", 2: "\u256e", 6: "\u2570", 8: "\u256f"}
+
+
+def _box_junction(border: str, row: int, col: int, h2: bool, v2: bool, rounded: bool) -> str:
+    """row/col are 0 (top/left), 1 (middle) or 2 (bottom/right). Rounded corners exist only for single lines."""
+    if border == "ascii":
+        return "+"
+    k = row * 3 + col
+    if rounded and not h2 and not v2 and k in _ROUNDED:
+        return _ROUNDED[k]
+    return _LINE_JUNCTIONS[(h2, v2)][k]
+
+
+def _box_h(border: str, h2: bool) -> str:
+    if border == "ascii":
+        return "=" if h2 else "-"
+    return "\u2550" if h2 else "\u2500"
+
+
+def _box_v(border: str, v2: bool) -> str:
+    if border == "ascii":
+        return "|"  # ASCII has no double vertical
+    return "\u2551" if v2 else "\u2502"
+
+
+def render_gfm(cells, widths, aligns, padding, color, wrap_cells=True, eq_after=(), delim_char="-"):
+    """eq_after: data-row indices (0 = header) followed by a `===` separator row."""
     n = len(cells)
     rows = len(cells[0])
     out: list[str] = []
@@ -701,19 +741,28 @@ def render_gfm(cells, widths, aligns, padding, color, wrap_cells=True):
                 row += style(pad + _align(seg, widths[j], aligns[j]) + pad) + "|"
             out.append(row)
 
+    def emit_equals():
+        out.append(dim("|" + "|".join(pad + "=" * widths[j] + pad for j in range(n)) + "|"))
+
     header_wrapped = [_w(cells[j][0], widths[j]) for j in range(n)]
     body_wrapped = [[_w(cells[j][r], widths[j]) for j in range(n)] for r in range(1, rows)]
     emit_row(header_wrapped, bold)
     # Width-1 special case: use '-' delimeter instead of the usual ':-'
     out.append(dim("|" + "|".join(
-        pad + (("-" if widths[j] == 1 else _dashes(widths[j], aligns[j]))) + pad
+        pad + ((delim_char if widths[j] == 1 else _dashes(widths[j], aligns[j], delim_char))) + pad
         for j in range(n)) + "|"))
-    for wrapped in body_wrapped:
+    if 0 in eq_after:
+        emit_equals()
+    for r, wrapped in enumerate(body_wrapped, 1):
         emit_row(wrapped)
+        if r in eq_after:
+            emit_equals()
     return out
 
 
-def render_box(cells, widths, aligns, padding, chars, color):
+def render_box(cells, widths, aligns, padding, border, color, h2, v2, v2_header, rounded):
+    """h2[i]: horizontal line i is double (0 = top, i = below data row i-1); v2[k]: vertical k is double (0 = left
+    edge), and v2_header the same for the header row and the lines above and below it."""
     n = len(cells)
     rows = len(cells[0])
     out: list[str] = []
@@ -721,29 +770,32 @@ def render_box(cells, widths, aligns, padding, chars, color):
     seg = [widths[j] + 2 * len(pad) for j in range(n)]
     bold = (lambda s: _ansi(s, "1")) if color else (lambda s: s)
     dim = (lambda s: _ansi(s, "2")) if color else (lambda s: s)
-
-    def content_row(wrapped: list[list[str]], style=lambda s: s):
+    def content_row(wrapped: list[list[str]], style=lambda s: s, vv=v2):
+        verts = [_box_v(border, v) for v in vv]
         h = max((len(w) for w in wrapped), default=1)
         for k in range(h):
-            row = dim(chars["v"])
+            row = dim(verts[0])
             for j in range(n):
                 seg_ = wrapped[j][k] if k < len(wrapped[j]) else ""
-                row += style(pad + _align(seg_, widths[j], aligns[j]) + pad) + dim(chars["v"])
+                row += style(pad + _align(seg_, widths[j], aligns[j]) + pad) + dim(verts[j + 1])
             out.append(row)
 
-    def border_line(left, mid, right):
-        out.append(dim(left + (chars["h"] * seg[0]) +
-                       "".join(mid + chars["h"] * s for s in seg[1:]) + right))
+    def border_line(i, row, vv=v2):
+        h = _box_h(border, h2[i])
+        joins = [_box_junction(border, row, 0 if k == 0 else 2 if k == n else 1, h2[i], vv[k], rounded)
+                 for k in range(n + 1)]
+        out.append(dim(joins[0] + "".join(h * seg[j] + joins[j + 1] for j in range(n))))
 
     header_wrapped = [_wrap_cell(cells[j][0], widths[j]) for j in range(n)]
     body_wrapped = [[_wrap_cell(cells[j][r], widths[j]) for j in range(n)] for r in range(1, rows)]
 
-    border_line(chars["tl"], chars["tm"], chars["tr"])
-    content_row(header_wrapped, bold)
+    # Unicode has no junction where a vertical turns from double to single, so the header's own lines take its style
+    border_line(0, 0, v2_header)
+    content_row(header_wrapped, bold, v2_header)
     for r in range(1, rows):
-        border_line(chars["ml"], chars["mm"], chars["mr"])
+        border_line(r, 1, v2_header if r == 1 else v2)
         content_row(body_wrapped[r - 1])
-    border_line(chars["bl"], chars["bm"], chars["br"])
+    border_line(rows, 2, v2_header if rows == 1 else v2)
     return out
 
 
@@ -757,12 +809,12 @@ def _align(s: str, width: int, align: str) -> str:
     return s + " " * gap
 
 
-def _dashes(width: int, align: str) -> str:
+def _dashes(width: int, align: str, char: str = "-") -> str:
     if align == "right":
-        return "-" * max(1, width - 1) + ":"
+        return char * max(1, width - 1) + ":"
     if align == "center":
-        return ":" + "-" * max(1, width - 2) + ":"
-    return ":" + "-" * max(1, width - 1)
+        return ":" + char * max(1, width - 2) + ":"
+    return ":" + char * max(1, width - 1)
 
 
 # ---------------------------------------------------------------------------
@@ -771,18 +823,24 @@ def _dashes(width: int, align: str) -> str:
 
 def reformat_block(block: list[str], target: int, strategy: str, beam_width: int,
                    min_col_width: int, debug: bool, border: str, color: bool,
-                   pad: bool, wrap_cells: bool) -> list[str]:
+                   pad: bool, wrap_cells: bool, style: TableStyle) -> list[str]:
     header = parse_row(block[0])
     aligns = parse_delim(block[1])
+    delim_eq = aligns is None and style.equals_rows and _is_equals_row(block[1])
+    if delim_eq:
+        aligns = parse_delim(block[1].replace("=", "-"))
     if aligns is None or len(aligns) != len(header):
         return block
     n = len(header)
-    rows = [parse_row(line) for line in block[2:]]
-    # normalise every row to n cells (GFM: pad missing, drop extras)
+    # normalise every row to n cells (GFM: pad missing, drop extras); `===` rows become separators
     norm = [header[:n]]
-    for r in rows:
-        nr = r[:n] + [""] * max(0, n - len(r))
-        norm.append(nr)
+    eq_after = set()
+    for line in block[2:]:
+        if style.equals_rows and _is_equals_row(line):
+            eq_after.add(len(norm) - 1)
+            continue
+        r = parse_row(line)
+        norm.append(r[:n] + [""] * max(0, n - len(r)))
     row_count = len(norm)
     cells = [[norm[r][j] for r in range(row_count)] for j in range(n)]
 
@@ -819,14 +877,42 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
             print(f"    budget={budget} mins={mins} sats={sats}", file=sys.stderr)
 
     if border in ("none", "normal"):
-        return render_gfm(cells, widths, aligns, padding, color)
-    return render_box(cells, widths, aligns, padding, BOX_CHARS[border], color)
+        return render_gfm(cells, widths, aligns, padding, color, eq_after=eq_after,
+                          delim_char="=" if delim_eq else "-")
+    h2 = [False] * (row_count + 1)
+    h2[0] = style.outer or style.header_top
+    h2[-1] = style.outer
+    if row_count > 1:
+        h2[1] = style.header_bottom or delim_eq
+    for r in eq_after:
+        h2[r + 1] = True
+    right = set(style.right_cols)
+    if style.auto_bold_cols:
+        right |= {j for j in range(n) if _is_bold_column(cells[j][1:])}
+    v2 = [style.outer] + [j in right for j in range(n)]
+    v2[-1] = v2[-1] or style.outer
+    v2_header = [v or style.header_columns for v in v2]
+    return render_box(cells, widths, aligns, padding, border, color, h2, v2, v2_header, style.rounded)
+
+
+def _is_equals_row(line: str) -> bool:
+    return all(re.fullmatch(r":?=+:?", c) for c in parse_row(line))
+
+
+def _is_bold_column(body: list[str]) -> bool:
+    """Some cells are wholly **bold** (or __bold__), and the rest are empty."""
+    return any(body) and all(not c or _is_bold(c) for c in body)
+
+
+def _is_bold(cell: str) -> bool:
+    n = len(cell)
+    return n > 4 and cell[:2] in ("**", "__") and (0, 2, n - 2, n) in _find_spans(cell)
 
 
 def process(text: str, target: int, strategy: str, beam_width: int,
             min_col_width: int, debug: bool, border: str, color: bool,
             pad: bool, wrap_cells: bool, wrap_text: bool,
-            unwrap_text: bool) -> str:
+            unwrap_text: bool, style: TableStyle = TableStyle()) -> str:
     lines = text.split("\n")
     out: list[str] = []
     fence = None  # (char, min_count)
@@ -852,7 +938,7 @@ def process(text: str, target: int, strategy: str, beam_width: int,
                 block.append(lines[j])
                 j += 1
             out.extend(reformat_block(block, target, strategy, beam_width, min_col_width,
-                                      debug, border, color, pad, wrap_cells))
+                                      debug, border, color, pad, wrap_cells, style))
             i = j
             continue
         if wrap_text or unwrap_text:
@@ -964,11 +1050,19 @@ def _reflow_paragraph(para: list[str], target: int, wrap_text: bool,
 # Undo mode
 # ---------------------------------------------------------------------------
 
+_LINE_TOP = "".join(j[:3] for j in _LINE_JUNCTIONS.values()) + "\u256d\u256e\u2500\u2550"
+_LINE_BORDER = "".join(_LINE_JUNCTIONS.values()) + "\u256d\u256e\u2570\u256f\u2500\u2550"
+_LINE_LEFTS = "".join(j[0::3] for j in _LINE_JUNCTIONS.values()) + "\u256d\u2570"
+_LINE_RIGHTS = "".join(j[2::3] for j in _LINE_JUNCTIONS.values()) + "\u256e\u256f"
+_LINE_VERTS = "\u2502\u2551"
+
+
 def _is_top_border(line):
+    """Return the box's vertical char ('\u2502' stands for both '\u2502' and '\u2551'), or None."""
     s = line.strip()
-    if s.startswith("\u250c") and s.endswith("\u2510") and all(c in "\u2500\u252c\u250c\u2510" for c in s):
+    if s and s[0] in _LINE_LEFTS and s[-1] in _LINE_RIGHTS and all(c in _LINE_TOP for c in s):
         return "\u2502"
-    if s.startswith("+") and s.endswith("+") and all(c in "+-" for c in s) and "-" in s:
+    if s.startswith("+") and s.endswith("+") and all(c in "+-=" for c in s) and s.strip("+"):
         return "|"
     return None
 
@@ -978,13 +1072,17 @@ def _is_border_line(line, vchar):
     if not s:
         return False
     if vchar == "\u2502":
-        return (s[0] in "\u250c\u251c\u2514" and s[-1] in "\u2510\u2524\u2518"
-                and all(c in "\u2500\u252c\u253c\u2534\u250c\u251c\u2514\u2510\u2524\u2518" for c in s))
-    return all(c in "+-" for c in s) and "+" in s and "-" in s
+        return s[0] in _LINE_LEFTS and s[-1] in _LINE_RIGHTS and all(c in _LINE_BORDER for c in s)
+    return all(c in "+-=" for c in s) and "+" in s and bool(s.strip("+"))
+
+
+def _is_double_border(line):
+    return "\u2550" in line or "=" in line
 
 
 def _is_content_line(line, vchar):
-    return line.strip().startswith(vchar)
+    s = line.strip()
+    return s.startswith(tuple(_LINE_VERTS)) if vchar == "\u2502" else s.startswith(vchar)
 
 
 _MD_DELIM_RE = re.compile(r"^\s{0,3}\|?\s*:?-+:?(\s*\|\s*:?-+:?)*\s*\|?\s*$")
@@ -992,13 +1090,14 @@ _MD_DELIM_RE = re.compile(r"^\s{0,3}\|?\s*:?-+:?(\s*\|\s*:?-+:?)*\s*\|?\s*$")
 
 def _split_box_row(line, vchar):
     s = line.strip()
-    if s.startswith(vchar):
+    verts = _LINE_VERTS if vchar == "│" else vchar
+    if s[:1] in verts:
         s = s[1:]
-    if s.endswith(vchar):
+    if s[-1:] in verts:
         s = s[:-1]
     if vchar == "|":
         return [c.strip() for c in split_pipes(s)]
-    return [c.strip() for c in s.split(vchar)]
+    return [c.strip() for c in re.split("[" + _LINE_VERTS + "]", s)]
 
 
 def _strip_close_reopen(result: str, nxt: str) -> tuple:
@@ -1037,16 +1136,20 @@ def _unwrap_sub_lines(sub_lines):
     return result
 
 
-def _parse_box_block(block):
+def _parse_box_block(block, style):
+    """Return (cells, eq_after), where eq_after holds the data rows followed by a double line that `style` doesn't
+    explain, so it must have come from a `===` row."""
     vchar = _is_top_border(block[0])
     if vchar is None:
         return None
     groups = []
+    double_after = []
     current = []
     for line in block:
         if _is_border_line(line, vchar):
             if current:
                 groups.append(current)
+                double_after.append(_is_double_border(line))
                 current = []
         elif _is_content_line(line, vchar):
             current.append(line)
@@ -1054,8 +1157,21 @@ def _parse_box_block(block):
             return None
     if current:
         groups.append(current)
+        double_after.append(False)
     if not groups:
         return None
+    last = len(groups) - 1
+    eq_after = {r for r in range(1, last) if double_after[r]}
+    if last >= 1 and double_after[0] and not style.header_bottom:
+        eq_after.add(0)
+    # a line box shows a double outer border on its bottom-left corner; an ASCII box only by a double top
+    top = block[0].strip()
+    if vchar == "\u2502":
+        outer = block[-1].strip()[0] in "╙╚"
+    else:
+        outer = style.outer or (_is_double_border(top) and not style.header_top)
+    if last >= 1 and double_after[last] and not outer:
+        eq_after.add(last)
     ncols = len(_split_box_row(groups[0][0], vchar))
     norm = []
     for grp in groups:
@@ -1069,16 +1185,16 @@ def _parse_box_block(block):
             rowvals.append(_unwrap_sub_lines(sub))
         norm.append(rowvals)
     row_count = len(norm)
-    return [[norm[r][j] for r in range(row_count)] for j in range(ncols)]
+    return [[norm[r][j] for r in range(row_count)] for j in range(ncols)], eq_after
 
 
-def _render_standard(cells):
+def _render_standard(cells, eq_after):
     n = len(cells)
     widths = [max(1, max(_width(c) for c in col)) for col in cells]
-    return render_gfm(cells, widths, ["left"] * n, 1, False, wrap_cells=False)
+    return render_gfm(cells, widths, ["left"] * n, 1, False, wrap_cells=False, eq_after=eq_after)
 
 
-def process_undo(text, target=80, wrap_text=False, unwrap_text=False):
+def process_undo(text, target=80, wrap_text=False, unwrap_text=False, style=TableStyle()):
     lines = text.split("\n")
     out = []
     fence = None
@@ -1110,9 +1226,9 @@ def process_undo(text, target=80, wrap_text=False, unwrap_text=False):
                     j += 1
                 else:
                     break
-            cells = _parse_box_block(block)
-            if cells is not None:
-                out.extend(_render_standard(cells))
+            parsed = _parse_box_block(block, style)
+            if parsed is not None:
+                out.extend(_render_standard(*parsed))
                 i = j
                 continue
         if wrap_text or unwrap_text:
@@ -1143,6 +1259,17 @@ def resolve_columns(flag) -> int:
     except Exception:
         pass
     return 80
+
+
+def _parse_col_list(spec: str) -> frozenset:
+    """'1,3-4' -> 0-based column indices {0, 2, 3}."""
+    cols = set()
+    for part in filter(None, (p.strip() for p in spec.split(","))):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m or int(m.group(1)) < 1 or int(m.group(2) or m.group(1)) < int(m.group(1)):
+            raise argparse.ArgumentTypeError(f"bad column list item {part!r}: use N or N-M, from 1")
+        cols.update(range(int(m.group(1)) - 1, int(m.group(2) or m.group(1))))
+    return frozenset(cols)
 
 
 def main(argv=None) -> int:
@@ -1195,6 +1322,27 @@ def main(argv=None) -> int:
                         help="border style when borders are on: none/normal "
                              "(GFM pipe table), ascii (+,-,|), line (box-drawing). "
                              "Default from preset (line for --polish, none for --pad)")
+    styling = parser.add_argument_group("table styling (box borders)")
+    styling.add_argument("--double-header-top", action=argparse.BooleanOptionalAction, default=False,
+                         help="double line above the header row (default: off)")
+    styling.add_argument("--double-header-bottom", action=argparse.BooleanOptionalAction, default=True,
+                         help="double line below the header row (default: on)")
+    styling.add_argument("--double-header-columns", action=argparse.BooleanOptionalAction, default=False,
+                         help="double vertical lines on the header row: its borders and column separators (default: off)")
+    styling.add_argument("--double-equals-rows", action=argparse.BooleanOptionalAction, default=True,
+                         help="treat a row of `===` cells as a double line between its neighbours, and a `===` "
+                              "delimiter row as a double line below the header (default: on)")
+    styling.add_argument("--double-outer-border", action=argparse.BooleanOptionalAction, default=False,
+                         help="double outside border (default: off)")
+    styling.add_argument("--rounded-corners", action=argparse.BooleanOptionalAction, default=False,
+                         help="round the four outer corners; only where both lines meeting there are single "
+                              "(default: off)")
+    styling.add_argument("--double-right-cols", type=_parse_col_list, default=frozenset(), metavar="LIST",
+                         help="columns with a double line on their right, e.g. 1,3-4 (1-based; default: none)")
+    styling.add_argument("--auto-double-bold-cols", action=argparse.BooleanOptionalAction, default=True,
+                         help="also give a double right line to columns whose body cells are all **bold** or "
+                              "empty, with at least one bold (default: on)")
+
     parser.add_argument("--color", choices=["auto", "always", "never"], default="auto",
                         help="ANSI color mode (bold header, dim borders/delimiter). "
                              "auto: color iff stdout is a TTY, honoring NO_COLOR / "
@@ -1245,16 +1393,20 @@ def main(argv=None) -> int:
         text = sys.stdin.read()
 
     color = resolve_color(args.color)
+    style = TableStyle(args.double_header_top, args.double_header_bottom, args.double_header_columns,
+                       args.double_equals_rows,
+                       args.double_outer_border, args.rounded_corners, args.double_right_cols,
+                       args.auto_double_bold_cols)
     if args.undo:
-        result = process_undo(text, target, args.wrap_text, args.unwrap_text)
+        result = process_undo(text, target, args.wrap_text, args.unwrap_text, style)
     else:
         if args.auto_undo:
             # Pre-process: convert any box tables back to plain markdown so the
             # normal table detection can re-polish them.
-            text = process_undo(text, target, False, False)
+            text = process_undo(text, target, False, False, style)
         result = process(text, target, args.strategy, args.beam_width,
                          args.min_col_width, args.debug, border, color,
-                         pad, wrap, args.wrap_text, args.unwrap_text)
+                         pad, wrap, args.wrap_text, args.unwrap_text, style)
     sys.stdout.write(result)
     return 0
 
