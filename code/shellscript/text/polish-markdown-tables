@@ -73,6 +73,13 @@ Usage:
                        ANSI color mode (bold header, dim borders/delimiter).
                        auto: color iff stdout is a TTY, honoring NO_COLOR,
                        CLICOLOR, CLICOLOR_FORCE.
+    --highlight / --no-highlight
+                       Pipe the result through a Markdown syntax highlighter.
+                       Default: on for --polish when one is installed and
+                       color is on.
+    --highlighter {auto,bat,pygmentize,highlight}
+                       Which one (auto: the first installed, in that order).
+                       Naming one turns --highlight on.
     --unwrap-text       Unwrap text paragraphs to single lines
     --wrap-text         Wrap text paragraphs to target width (GFM rules)
     --rewrap-text       Unwrap, then wrap
@@ -85,6 +92,7 @@ import argparse
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import unicodedata
@@ -1437,6 +1445,12 @@ def main(argv=None) -> int:
                          help="also give a double right line to columns whose body cells are all **bold** or "
                               "empty, with at least one bold (default: on)")
 
+    parser.add_argument("--highlight", action=argparse.BooleanOptionalAction, default=None,
+                        help="pipe the result through a Markdown syntax highlighter (default: on for "
+                             "--polish when one is installed and color is on)")
+    parser.add_argument("--highlighter", choices=["auto"] + list(HIGHLIGHTERS), default="auto",
+                        help="which highlighter; auto picks the first installed of "
+                             f"{', '.join(HIGHLIGHTERS)}. Naming one turns --highlight on")
     parser.add_argument("--color", choices=["auto", "always", "never"], default="auto",
                         help="ANSI color mode (bold header, dim borders/delimiter). "
                              "auto: color iff stdout is a TTY, honoring NO_COLOR / "
@@ -1463,6 +1477,7 @@ def main(argv=None) -> int:
 
     # --polish wins over --pad
     tables = True
+    highlight = False
     if args.polish is False:
         pad, wrap, border_default, text_steps = False, False, "none", set()
         tables = args.rewrap_table_cells or any(
@@ -1471,6 +1486,7 @@ def main(argv=None) -> int:
         pad, wrap, border_default, text_steps = True, False, "none", set()
     else:
         pad, wrap, border_default, text_steps = True, True, "line", {"unwrap", "wrap"}
+        highlight = not args.undo
     # naming a text step replaces the preset's; --no-* removes one
     named = {"unwrap": args.unwrap_text, "wrap": args.wrap_text}
     if args.rewrap_text:
@@ -1500,6 +1516,14 @@ def main(argv=None) -> int:
         text = sys.stdin.read()
 
     color = resolve_color(args.color)
+    named_highlighter = args.highlighter != "auto"
+    want = args.highlight if args.highlight is not None else (highlight or named_highlighter)
+    highlighter = _highlighter_cmd(args.highlighter) if want and color else None
+    if want and color and highlighter is None and (args.highlight or named_highlighter):
+        print(f"polish-markdown-tables: no highlighter found ({args.highlighter}); printing without highlighting",
+              file=sys.stderr)
+    # only bat copes with our own ANSI codes in its input
+    own_color = color and (highlighter is None or _is_bat(highlighter[0]))
     style = TableStyle(args.double_header_top, args.double_header_bottom, args.double_header_columns,
                        args.double_equals_rows,
                        args.double_outer_border, args.rounded_corners, args.double_right_cols,
@@ -1512,10 +1536,57 @@ def main(argv=None) -> int:
             # normal table detection can re-polish them.
             text = process_undo(text, target, False, False, style)
         result = process(text, target, args.strategy, args.beam_width,
-                         args.min_col_width, args.debug, border, color,
+                         args.min_col_width, args.debug, border, own_color,
                          pad, wrap, wrap_text, unwrap, style, tables)
+    if highlighter:
+        try:
+            return subprocess.run(highlighter, input=result, encoding="utf-8").returncode
+        except OSError:
+            pass
     sys.stdout.write(result)
     return 0
+
+
+HIGHLIGHTERS = ("bat", "pygmentize", "highlight")
+
+
+def _highlighter_cmd(choice: str):
+    """Command line for `choice`, or for auto the first installed of HIGHLIGHTERS; None if not installed."""
+    truecolor = os.environ.get("COLORTERM") in ("truecolor", "24bit")
+    for name in HIGHLIGHTERS if choice == "auto" else (choice,):
+        if name == "bat":
+            exe = shutil.which("bat") or shutil.which("batcat")  # Debian and Ubuntu install bat as batcat
+            if exe:
+                return [exe, "--plain", "--language=markdown", "--color=always"]
+        elif name == "pygmentize":
+            exe = shutil.which("pygmentize")
+            if exe:
+                return [exe, "-l", "markdown", "-f", "terminal16m" if truecolor else "terminal256"]
+        elif name == "highlight":
+            exe = _find_andre_simon_highlight()
+            if exe:
+                return [exe, "--syntax=markdown", "-O", "truecolor" if truecolor else "xterm256"]
+    return None
+
+
+def _is_bat(exe: str) -> bool:
+    return os.path.basename(exe) in ("bat", "batcat")
+
+
+def _find_andre_simon_highlight():
+    """Other tools are called `highlight` too (jsh has one), so ask each on PATH who wrote it."""
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        exe = os.path.join(d or ".", "highlight")
+        if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
+            continue
+        try:
+            out = subprocess.run([exe, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+                                 text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if re.search(r"Andr[eé] Simon", out):
+            return exe
+    return None
 
 
 if __name__ == "__main__":
