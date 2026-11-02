@@ -3,7 +3,7 @@
 
 Wraps text paragraphs, and lays out pipe tables: padded, cell-wrapped, and drawn with box-drawing or ASCII borders.
 Box tables drawn earlier are converted back (auto-undo) before re-polishing, and --undo converts them back to plain
-Markdown. --help lists every option with its default; on/off options also have a --no- form.
+Markdown. On/off options also have a --no- form. The defaults are listed at the top of --help (DEFAULTS_HELP).
 
 Usage:
     polish-markdown [options] [FILE]        (FILE defaults to stdin)
@@ -13,8 +13,8 @@ General:
     -u, --undo          convert box tables back to plain Markdown
     --debug             print per-table widths/heights to stderr
 
-Presets:
-    --polish            tables padded, cell-wrapped, line borders; text rewrapped; highlighted (default)
+Presets (any other option drops the defaults, so only what you name applies, unless you add a preset):
+    --polish            tables padded, cell-wrapped, line borders; text rewrapped; highlighted (the default)
     --pad               tables padded only (legal Markdown); text untouched
     --no-polish         change nothing (tables are still recognised, so text options skip them);
                         then enable options one by one
@@ -26,10 +26,10 @@ Tables:
     --auto-undo         convert box tables back to Markdown before re-polishing them
 
 Table styling (box borders):
-    --double-header-top   --double-header-bottom (on)   --double-header-columns
-    --double-equals-rows (on)   a `|===|===|` row draws a double line
+    --double-header-top   --double-header-bottom (preset)   --double-header-columns
+    --double-equals-rows (preset)   a `|===|===|` row draws a double line
     --double-outer-border   --rounded-corners   --double-right-cols LIST (e.g. 1,3-4)
-    --auto-double-bold-cols (on)   --auto-align-numbers (on)
+    --auto-double-bold-cols (preset)   --auto-align-numbers (preset)
 
 Text:
     --unwrap-text   --wrap-text (joins first)   --rewrap-text (both, in that order)
@@ -1332,8 +1332,10 @@ def _parse_col_list(spec: str) -> frozenset:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="polish-markdown",
-        description=(
-            "Reflow Markdown text paragraphs and pipe tables to a target width. Tables can be padded, "
+        usage="%(prog)s [options] [FILE]",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=DEFAULTS_HELP + (
+            "\nReflow Markdown text paragraphs and pipe tables to a target width. Tables can be padded, "
             "word-wrapped, and drawn with box-drawing or ASCII borders. An undo mode converts box tables "
             "back to plain Markdown."
         ),
@@ -1341,7 +1343,7 @@ def main(argv=None) -> int:
     parser.add_argument("file", nargs="?", help="markdown file (default: stdin)")
     parser.add_argument("-C", "--columns", type=int, metavar="N",
                         help="target line width (default: $COLUMNS, tput cols, or 80)")
-    parser.add_argument("-u", "--undo", action="store_true",
+    parser.add_argument("-u", "--undo", action="store_true", default=None,
                         help="convert box-drawing tables back to plain markdown "
                              "(combine with a text option for prose)")
     parser.add_argument("--debug", action="store_true",
@@ -1350,10 +1352,10 @@ def main(argv=None) -> int:
     presets = parser.add_argument_group("presets")
     presets.add_argument("--polish", action=argparse.BooleanOptionalAction, default=None,
                          help="tables padded, cell-wrapped, line borders; text rewrapped; output highlighted "
-                              "(default). --no-polish changes nothing: tables are still recognised, so text "
+                              "(the default, until any other option is given). --no-polish changes nothing: tables are still recognised, so text "
                               "options skip them. Any table option then formats tables, from no padding, "
                               "no wrapping and GFM borders")
-    presets.add_argument("--pad", action="store_true",
+    presets.add_argument("--pad", action="store_true", default=None,
                          help="padding on, wrapping off, borders off; "
                               "produces legal markdown")
 
@@ -1364,14 +1366,14 @@ def main(argv=None) -> int:
     table_opts.add_argument("--wrap-table-cells", action=argparse.BooleanOptionalAction,
                             default=None,
                             help="force cell word-wrapping on or off (off = saturated widths)")
-    table_opts.add_argument("--rewrap-table-cells", action="store_true",
+    table_opts.add_argument("--rewrap-table-cells", action="store_true", default=None,
                             help="--auto-undo then --wrap-table-cells: rejoin the lines of already-polished "
                                  "cells, then wrap them again (what --polish does)")
     table_opts.add_argument("-b", "--border",
                             choices=["none", "normal", "ascii", "line"],
                             default=None,
                             help="border style: none/normal (GFM pipe table), ascii (+,-,|), line "
-                                 "(box-drawing). Default from preset (line for --polish, none for --pad)")
+                                 "(box-drawing). Default from preset (line for --polish, none for --pad and no preset)")
     table_opts.add_argument("-s", "--strategy", choices=sorted(STRATEGIES), default="smart",
                             help="column-balancing strategy (default: smart)")
     table_opts.add_argument("--beam-width", type=int, default=64,
@@ -1385,28 +1387,28 @@ def main(argv=None) -> int:
                                  "can be re-formatted (default: on, unless tables are "
                                  "left alone). Use --no-auto-undo to leave box tables untouched.")
     styling = parser.add_argument_group("table styling (box borders)")
-    styling.add_argument("--double-header-top", action=argparse.BooleanOptionalAction, default=False,
+    styling.add_argument("--double-header-top", action=argparse.BooleanOptionalAction, default=None,
                          help="double line above the header row (default: off)")
-    styling.add_argument("--double-header-bottom", action=argparse.BooleanOptionalAction, default=True,
-                         help="double line below the header row (default: on)")
-    styling.add_argument("--double-header-columns", action=argparse.BooleanOptionalAction, default=False,
+    styling.add_argument("--double-header-bottom", action=argparse.BooleanOptionalAction, default=None,
+                         help="double line below the header row (on in presets)")
+    styling.add_argument("--double-header-columns", action=argparse.BooleanOptionalAction, default=None,
                          help="double vertical lines on the header row: its borders and column separators (default: off)")
-    styling.add_argument("--double-equals-rows", action=argparse.BooleanOptionalAction, default=True,
+    styling.add_argument("--double-equals-rows", action=argparse.BooleanOptionalAction, default=None,
                          help="treat a row of `===` cells as a double line between its neighbours, and a `===` "
-                              "delimiter row as a double line below the header (default: on)")
-    styling.add_argument("--double-outer-border", action=argparse.BooleanOptionalAction, default=False,
+                              "delimiter row as a double line below the header (on in presets)")
+    styling.add_argument("--double-outer-border", action=argparse.BooleanOptionalAction, default=None,
                          help="double outside border (default: off)")
-    styling.add_argument("--rounded-corners", action=argparse.BooleanOptionalAction, default=False,
+    styling.add_argument("--rounded-corners", action=argparse.BooleanOptionalAction, default=None,
                          help="round the four outer corners; only where both lines meeting there are single "
                               "(default: off)")
-    styling.add_argument("--double-right-cols", type=_parse_col_list, default=frozenset(), metavar="LIST",
+    styling.add_argument("--double-right-cols", type=_parse_col_list, default=None, metavar="LIST",
                          help="columns with a double line on their right, e.g. 1,3-4 (1-based; default: none)")
-    styling.add_argument("--auto-align-numbers", action=argparse.BooleanOptionalAction, default=True,
+    styling.add_argument("--auto-align-numbers", action=argparse.BooleanOptionalAction, default=None,
                          help="right-align columns whose delimiter has no colons when at least 75%% of their "
-                              "body cells are numbers (default: on)")
-    styling.add_argument("--auto-double-bold-cols", action=argparse.BooleanOptionalAction, default=True,
+                              "body cells are numbers (on in presets)")
+    styling.add_argument("--auto-double-bold-cols", action=argparse.BooleanOptionalAction, default=None,
                          help="also give a double right line to columns whose body cells are all **bold** or "
-                              "empty, with at least one bold (default: on)")
+                              "empty, with at least one bold (on in presets)")
 
     text_opts = parser.add_argument_group("text (override the preset)")
     text_opts.add_argument("--unwrap-text", action=argparse.BooleanOptionalAction, default=None,
@@ -1415,7 +1417,7 @@ def main(argv=None) -> int:
     text_opts.add_argument("--wrap-text", action=argparse.BooleanOptionalAction, default=None,
                            help="reflow text paragraphs to target width, joining their lines first "
                                 "(GFM paragraph rules; box tables are left intact)")
-    text_opts.add_argument("--rewrap-text", action="store_true",
+    text_opts.add_argument("--rewrap-text", action="store_true", default=None,
                            help="--unwrap-text then --wrap-text (default for --polish)")
 
     output = parser.add_argument_group("output")
@@ -1426,7 +1428,7 @@ def main(argv=None) -> int:
     output.add_argument("--highlight", action=argparse.BooleanOptionalAction, default=None,
                         help="pipe the result through a Markdown syntax highlighter (default: on for "
                              "--polish when one is installed and color is on)")
-    output.add_argument("--highlighter", choices=["auto"] + list(HIGHLIGHTERS), default="auto",
+    output.add_argument("--highlighter", choices=["auto"] + list(HIGHLIGHTERS), default=None,
                         help="which highlighter; auto picks the first installed of "
                              f"{', '.join(HIGHLIGHTERS)}. Naming one turns --highlight on")
     args = parser.parse_args(argv)
@@ -1436,14 +1438,17 @@ def main(argv=None) -> int:
     if args.min_col_width < 1:
         parser.error("--min-col-width must be >= 1")
 
-    # --polish wins over --pad
+    # unset options are None; any set one (bar the tuning ones) drops the --polish default. --polish wins over --pad
+    options_given = any(v is not None for k, v in vars(args).items() if k not in TUNING_OPTIONS)
+    preset = (None if args.polish is False else "polish" if args.polish or not options_given
+              else "pad" if args.pad else None)
     tables = True
     highlight = False
-    if args.polish is False:
+    if preset is None:
         pad, wrap, border_default, text_steps = False, False, "none", set()
-        tables = args.rewrap_table_cells or any(
+        tables = bool(args.rewrap_table_cells) or any(
             v is not None for v in (args.pad_table_columns, args.wrap_table_cells, args.border))
-    elif args.pad and not args.polish:
+    elif preset == "pad":
         pad, wrap, border_default, text_steps = True, False, "none", set()
     else:
         pad, wrap, border_default, text_steps = True, True, "line", {"unwrap", "wrap"}
@@ -1477,25 +1482,25 @@ def main(argv=None) -> int:
         text = sys.stdin.read()
 
     color = resolve_color(args.color)
-    named_highlighter = args.highlighter != "auto"
+    named_highlighter = args.highlighter is not None
     want = args.highlight if args.highlight is not None else (highlight or named_highlighter)
-    highlighter = _highlighter_cmd(args.highlighter) if want and color else None
+    highlighter = _highlighter_cmd(args.highlighter or "auto") if want and color else None
     if want and color and highlighter is None and (args.highlight or named_highlighter):
         print(f"polish-markdown: no highlighter found ({args.highlighter}); printing without highlighting",
               file=sys.stderr)
     # only bat copes with our own ANSI codes in its input
     own_color = color and (highlighter is None or _is_bat(highlighter[0]))
-    style = TableStyle(args.double_header_top, args.double_header_bottom, args.double_header_columns,
-                       args.double_equals_rows,
-                       args.double_outer_border, args.rounded_corners, args.double_right_cols,
-                       args.auto_double_bold_cols, args.auto_align_numbers)
+    style = _table_style(args, TableStyle() if preset else TableStyle(False, False, False, False, False, False,
+                                                                       frozenset(), False, False))
+    # tables being read back were most likely drawn with the defaults, so unset options take those
+    read_style = _table_style(args, TableStyle())
     if args.undo:
-        result = process_undo(text, target, wrap_text, unwrap, style)
+        result = process_undo(text, target, wrap_text, unwrap, read_style)
     else:
         if auto_undo:
             # Pre-process: convert any box tables back to plain markdown so the
             # normal table detection can re-polish them.
-            text = process_undo(text, target, False, False, style)
+            text = process_undo(text, target, False, False, read_style)
         result = process(text, target, args.strategy, args.beam_width,
                          args.min_col_width, args.debug, border, own_color,
                          pad, wrap, wrap_text, unwrap, style, tables)
@@ -1508,7 +1513,35 @@ def main(argv=None) -> int:
     return 0
 
 
+DEFAULTS_HELP = """\
+defaults:
+  With no options, it runs as --polish, which means:
+    --pad-table-columns --rewrap-table-cells --border line
+    --double-header-bottom --double-equals-rows --auto-double-bold-cols --auto-align-numbers
+    --rewrap-text --highlight (when a highlighter is installed and color is on)
+  Any option drops all of these, so only what you name applies; add --polish or --pad to start from a preset.
+  Exceptions, which keep the defaults: -C, --color, --debug, -s, --beam-width, --min-col-width
+"""
+
+# Options that only tune a value, so passing them keeps the defaults
+TUNING_OPTIONS = {"file", "columns", "color", "debug", "strategy", "beam_width", "min_col_width"}
+
 HIGHLIGHTERS = ("bat", "pygmentize", "highlight")
+
+
+def _table_style(args, defaults: TableStyle) -> TableStyle:
+    """TableStyle from the styling options, taking `defaults` for those not given."""
+    def pick(value, default):
+        return default if value is None else value
+    return TableStyle(pick(args.double_header_top, defaults.header_top),
+                      pick(args.double_header_bottom, defaults.header_bottom),
+                      pick(args.double_header_columns, defaults.header_columns),
+                      pick(args.double_equals_rows, defaults.equals_rows),
+                      pick(args.double_outer_border, defaults.outer),
+                      pick(args.rounded_corners, defaults.rounded),
+                      pick(args.double_right_cols, defaults.right_cols),
+                      pick(args.auto_double_bold_cols, defaults.auto_bold_cols),
+                      pick(args.auto_align_numbers, defaults.auto_align_numbers))
 
 
 def _highlighter_cmd(choice: str):
