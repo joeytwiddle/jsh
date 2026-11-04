@@ -6,6 +6,14 @@
 # Each piece is omitted entirely — separators and all — when the source is
 # unavailable or produces no value, so nothing stale or blank is ever shown.
 
+# Apple Silicon offers none of these without sudo, so skip the helper processes unless a temperature tool is installed.
+# OSTYPE and HOSTTYPE are set by bash (macOS's /bin/sh), so this check starts no processes.
+case "$OSTYPE/$HOSTTYPE" in
+    darwin*/arm64|darwin*/aarch64)
+        command -v osx-cpu-temp >/dev/null 2>&1 || command -v istats >/dev/null 2>&1 || exit 0
+        ;;
+esac
+
 out=""
 add() {
     [ -n "$1" ] || return 0
