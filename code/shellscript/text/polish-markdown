@@ -1555,10 +1555,15 @@ def main(argv=None) -> int:
     _KEEP_LINKS = not (preset == "polish" if args.wrap_links is None else args.wrap_links)
     target = resolve_columns(args.columns)
     if args.file:
-        with open(args.file, "r") as f:
-            text = f.read()
+        with open(args.file, "rb") as f:
+            raw = f.read()
     else:
-        text = sys.stdin.read()
+        raw = sys.stdin.buffer.read()
+    # so --no-polish returns its input byte for byte: bytes that aren't UTF-8 pass through, and line endings stay
+    text = raw.decode("utf-8", "surrogateescape")
+    eol = _line_ending(text)
+    if eol != "\n":
+        text = text.replace(eol, "\n")
 
     color = resolve_color(args.color)
     named_highlighter = args.highlighter is not None
@@ -1592,12 +1597,15 @@ def main(argv=None) -> int:
         result = process(text, target, args.strategy, args.beam_width,
                          args.min_col_width, args.debug, border, own_color,
                          pad, wrap, wrap_text, unwrap, style, tables)
+    if eol != "\n":
+        result = result.replace("\n", eol)
+    data = result.encode("utf-8", "surrogateescape")
     if highlighter:
         try:
-            return subprocess.run(highlighter, input=result, encoding="utf-8").returncode
+            return subprocess.run(highlighter, input=data).returncode
         except OSError:
             pass
-    sys.stdout.write(result)
+    sys.stdout.buffer.write(data)
     return 0
 
 
@@ -1619,6 +1627,7 @@ examples:
                                                   and each column's alignment written into its delimiter row
   polish-markdown --rewrap-text -C 100 notes.md   rewrap prose to 100 columns, leaving tables alone
   polish-markdown --undo polished.md              turn box tables back into plain Markdown
+  polish-markdown --no-polish notes.md            get the input back, byte for byte: a base to add options to
   polish-markdown --polish --omit-row-borders --omit-outer-column-borders notes.md
                                                   use more minimalist table borders
 """
@@ -1647,6 +1656,17 @@ def _table_style(args, defaults: TableStyle) -> TableStyle:
                       pick(args.omit_inner_column_borders, defaults.omit_inner_columns),
                       pick(args.omit_outer_column_borders, defaults.omit_outer_columns),
                       pick(args.add_alignment_marks, defaults.alignment_marks))
+
+
+def _line_ending(text: str) -> str:
+    """The file's line ending: CRLF or CR when every line uses it, else LF (mixed files are processed as they are)."""
+    crlf = text.count("\r\n")
+    lf, cr = text.count("\n") - crlf, text.count("\r") - crlf
+    if crlf and not lf and not cr:
+        return "\r\n"
+    if cr and not lf and not crlf:
+        return "\r"
+    return "\n"
 
 
 def _highlighter_cmd(choice: str):
