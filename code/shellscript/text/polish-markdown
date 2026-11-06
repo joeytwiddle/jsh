@@ -20,7 +20,7 @@ Presets (any other option drops the defaults, so only what you name applies, unl
                         then enable options one by one
 
 Tables:
-    --pad-table-columns   --wrap-table-cells   --rewrap-table-cells (--auto-undo, then wrap)
+    --pad-table-columns   --wrap-table-cells   --rewrap-table-cells (--auto-undo, then wrap)   --wrap-links (--polish)
     -b, --border {none,normal,ascii,line}
     -s, --strategy {naive,weighted,nuanced,smart}   --beam-width N   --min-col-width N
     --auto-undo         convert box tables back to Markdown before re-polishing them
@@ -248,17 +248,31 @@ def _find_spans(text: str) -> tuple:
     return tuple(sorted(spans))
 
 
+_LINK_RE = re.compile(r"!?\[[^\]\n]*\]\([^)\s]*\)")
+_WORD_RE = re.compile(rf"(?:{_LINK_RE.pattern}|[^ ])+")  # a link is one word, spaces in its text included
+_PLAIN_WORD_RE = re.compile(r"[^ ]+")
+_KEEP_LINKS = True  # set once by main(), from --wrap-links
+
+
+@lru_cache(maxsize=None)
+def _find_links(text: str) -> tuple:
+    """(start, end) of each `[text](url)` link or image that must not be wrapped."""
+    return tuple(m.span() for m in _LINK_RE.finditer(text)) if _KEEP_LINKS else ()
+
+
 def _wrap_offsets(text: str, width: int, spans: list) -> list:
     """Greedy word-wrap returning (start, end, hyphen) slices of `text`.
 
     Like wrap(), but overlong words are never hard-broken inside or next to a marker of one of `spans`, so the markers can be closed and reopened cleanly around each break.
+    Links are never broken: one wider than `width` overflows its line.
     """
     chunk = max(1, width - 1)
     hyphen = "-" if width >= 2 else ""
     prefix = _layout(text)[0]
+    links = _find_links(text)
     out: list = []
     cur = None  # (start, end)
-    for m in re.finditer(r"[^ ]+", text):
+    for m in (_WORD_RE if links else _PLAIN_WORD_RE).finditer(text):
         ws, we = m.start(), m.end()
         if prefix[we] - prefix[ws] <= width:
             if cur is not None:
@@ -271,8 +285,8 @@ def _wrap_offsets(text: str, width: int, spans: list) -> list:
         if cur is not None:
             out.append((cur[0], cur[1], ""))
         while prefix[we] - prefix[ws] > width:
-            cut = _safe_cut(text, ws, we, chunk, spans)
-            out.append((ws, cut, hyphen))
+            cut = _safe_cut(text, ws, we, chunk, spans, links)
+            out.append((ws, cut, hyphen if cut < we else ""))
             ws = cut
         cur = (ws, we) if ws < we else None
     if cur is not None:
@@ -280,8 +294,9 @@ def _wrap_offsets(text: str, width: int, spans: list) -> list:
     return out or [(0, 0, "")]
 
 
-def _safe_cut(text: str, lo: int, hi: int, chunk: int, spans) -> int:
-    """Pick where to hard-break text[lo:hi]: a cluster boundary never inside or next to a marker of `spans`.
+def _safe_cut(text: str, lo: int, hi: int, chunk: int, spans, links=()) -> int:
+    """Pick where to hard-break text[lo:hi]: a cluster boundary never inside or next to a marker of `spans`, nor
+    inside one of `links`.
 
     Takes the furthest such boundary whose segment fits `chunk` columns, else the nearest one beyond (overflow).
     Always returns an offset in (lo, hi].
@@ -291,16 +306,18 @@ def _safe_cut(text: str, lo: int, hi: int, chunk: int, spans) -> int:
     last = bisect_left(ends, hi)
     fit = min(last, bisect_right(ends, bisect_right(prefix, prefix[lo] + chunk) - 1))
     for k in range(fit - 1, first - 1, -1):
-        if _marker_safe(ends[k], spans):
+        if _marker_safe(ends[k], spans, links):
             return ends[k]
+    if any(a < hi and lo < b for a, b in links):
+        return hi  # overflowing anyway: keep the link with its punctuation
     for k in range(max(fit, first), last):
-        if _marker_safe(ends[k], spans):
+        if _marker_safe(ends[k], spans, links):
             return ends[k]
     return hi
 
 
-def _marker_safe(cut: int, spans) -> bool:
-    return not any(a < cut <= b or c <= cut < d for a, b, c, d in spans)
+def _marker_safe(cut: int, spans, links=()) -> bool:
+    return not any(a < cut <= b or c <= cut < d for a, b, c, d in spans) and not any(a < cut < b for a, b in links)
 
 
 @lru_cache(maxsize=None)
@@ -309,24 +326,29 @@ def _wrap_cell(text: str, width: int) -> tuple:
 
     The wrap width shrinks only as far as needed to leave room for the added markers, so every line stays within
     `width` (keeping borders aligned) and a cell that fits is never touched. A column too narrow for the markers
-    falls back to plain wrap().
+    falls back to plain wrap(). A line holding a link wider than the wrap width overflows, as no narrowing helps it.
     """
     if _width(text) <= width or width < 1:
         return (text,)
     spans = _find_spans(text)
+    links = _find_links(text)
+    prefix = _layout(text)[0]
     least = 2 if width >= 2 else 1  # below 2, hard breaks lose their '-' and --undo can't rejoin them
     eff = width
     while True:
         rendered = []
+        over = 0
         for start, end, hyphen in _wrap_offsets(text, eff, spans):
             reopen = "".join(text[a:b] for a, b, c, _ in spans if b <= start and c >= start and a < start)
             close = "".join(text[c:d] for a, b, c, d in reversed(spans) if b <= end and c >= end)
-            rendered.append(reopen + text[start:end] + hyphen + close)
-        over = max(_width(line) for line in rendered) - width
+            line = reopen + text[start:end] + hyphen + close
+            rendered.append(line)
+            if not any(start <= a and b <= end and prefix[b] - prefix[a] > eff for a, b in links):
+                over = max(over, _width(line) - width)
         if over <= 0:
             return tuple(rendered)
         if eff <= least:
-            return tuple(wrap(text, width))
+            return tuple(rendered) if links else tuple(wrap(text, width))
         eff = max(least, eff - over)
 
 
@@ -1380,6 +1402,9 @@ def main(argv=None) -> int:
                             help="beam width for the smart search (default: 64)")
     table_opts.add_argument("--min-col-width", type=int, default=2,
                             help="minimum column width (default: 2)")
+    table_opts.add_argument("--wrap-links", action=argparse.BooleanOptionalAction, default=None,
+                            help="let cell wrapping break inside [text](url) links (default: on for --polish). "
+                                 "With --no-wrap-links, a link wider than its column overflows it")
     table_opts.add_argument("--auto-undo", action=argparse.BooleanOptionalAction,
                             default=None,
                             help="before polishing, auto-convert any box-drawing "
@@ -1474,6 +1499,8 @@ def main(argv=None) -> int:
     if border == "normal":
         border = "none"
 
+    global _KEEP_LINKS
+    _KEEP_LINKS = not (preset == "polish" if args.wrap_links is None else args.wrap_links)
     target = resolve_columns(args.columns)
     if args.file:
         with open(args.file, "r") as f:
@@ -1516,15 +1543,15 @@ def main(argv=None) -> int:
 DEFAULTS_HELP = """\
 defaults:
   With no options, it runs as --polish, which means:
-    --pad-table-columns --rewrap-table-cells --border line
+    --pad-table-columns --rewrap-table-cells --wrap-links --border line
     --double-header-bottom --double-equals-rows --auto-double-bold-cols --auto-align-numbers
     --rewrap-text --highlight (when a highlighter is installed and color is on)
   Any option drops all of these, so only what you name applies; add --polish or --pad to start from a preset.
-  Exceptions, which keep the defaults: -C, --color, --debug, -s, --beam-width, --min-col-width
+  Exceptions, which keep the defaults: -C, --color, --wrap-links, --debug, -s, --beam-width, --min-col-width
 """
 
 # Options that only tune a value, so passing them keeps the defaults
-TUNING_OPTIONS = {"file", "columns", "color", "debug", "strategy", "beam_width", "min_col_width"}
+TUNING_OPTIONS = {"file", "columns", "color", "wrap_links", "debug", "strategy", "beam_width", "min_col_width"}
 
 HIGHLIGHTERS = ("bat", "pygmentize", "highlight")
 
