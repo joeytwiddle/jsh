@@ -13,7 +13,7 @@ General:
     -u, --undo          convert box tables back to plain Markdown
     --debug             print per-table widths/heights to stderr
 
-Presets (any other option drops the defaults, so only what you name applies, unless you add a preset):
+Presets (the last one given wins; any other option drops the defaults, so only what you name applies):
     --polish            tables padded, cell-wrapped, line borders; text rewrapped; highlighted (the default)
     --pad               tables padded only (legal Markdown); text untouched
     --no-polish         change nothing (tables are still recognised, so text options skip them);
@@ -1405,13 +1405,14 @@ def main(argv=None) -> int:
     parser.add_argument("--debug", action="store_true",
                         help="print per-table widths/heights for all strategies to stderr")
 
-    presets = parser.add_argument_group("presets")
-    presets.add_argument("--polish", action=argparse.BooleanOptionalAction, default=None,
+    presets = parser.add_argument_group("presets (the last one given wins)")
+    presets.add_argument("--polish", dest="preset", action="store_const", const="polish", default=None,
                          help="tables padded, cell-wrapped, line borders; text rewrapped; output highlighted "
-                              "(the default, until any other option is given). --no-polish changes nothing: tables are still recognised, so text "
-                              "options skip them. Any table option then formats tables, from no padding, "
-                              "no wrapping and GFM borders")
-    presets.add_argument("--pad", action="store_true", default=None,
+                              "(the default, until any other option is given)")
+    presets.add_argument("--no-polish", dest="preset", action="store_const", const="none",
+                         help="change nothing: tables are still recognised, so text options skip them. Any table "
+                              "option then formats tables, from no padding, no wrapping and GFM borders")
+    presets.add_argument("--pad", dest="preset", action="store_const", const="pad",
                          help="padding on, wrapping off, borders off; "
                               "produces legal markdown")
 
@@ -1515,10 +1516,11 @@ def main(argv=None) -> int:
     if args.min_col_width < 1:
         parser.error("--min-col-width must be >= 1")
 
-    # unset options are None; any set one (bar the tuning ones) drops the --polish default. --polish wins over --pad
+    # unset options are None; any set one (bar the tuning ones) drops the --polish default
     options_given = any(v is not None for k, v in vars(args).items() if k not in TUNING_OPTIONS)
-    preset = (None if args.polish is False else "polish" if args.polish or not options_given
-              else "pad" if args.pad else None)
+    preset = args.preset or (None if options_given else "polish")
+    if preset == "none":
+        preset = None
     tables = True
     highlight = False
     if preset is None:
