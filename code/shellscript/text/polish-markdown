@@ -675,36 +675,22 @@ def resolve_color(mode: str) -> bool:
 
 @dataclass(frozen=True)
 class TableStyle:
-    """Which box lines are double (or corners rounded). Columns are 0-based."""
-    header_top: bool = False
-    header_bottom: bool = True
-    header_columns: bool = False
+    """Box line styles ("none", "single", "double" or "thick"; None: unset) and other table options. Columns are
+    0-based."""
+    header: tuple = (None, None, None, "double")  # its lines, its verticals, the lines above and below it
+    outer: tuple = ("single", "single")  # top and bottom lines, left and right edges
+    inner: tuple = ("single", "single")  # lines between body rows, lines between columns
+    cell_corners: str = "join"  # join or gap
+    table_corners: str = "join"  # join, gap or rounded
     equals_rows: bool = True
-    outer: bool = False
-    rounded: bool = False
     right_cols: frozenset = frozenset()
     auto_bold_cols: bool = True
     auto_align_numbers: bool = True
-    omit_header_border: bool = False
-    omit_row_borders: bool = False
-    omit_inner_columns: bool = False
-    omit_outer_columns: bool = False
     alignment_marks: bool = False
 
 
 _WEIGHTS = {"none": 0, "single": 1, "thick": 2, "double": 3}
 _ROUNDED = {0: "\u256d", 2: "\u256e", 6: "\u2570", 8: "\u256f"}
-
-
-def _box_junction(border: str, row: int, col: int, h2: bool, v2: bool, rounded: bool) -> str:
-    """row/col are 0 (top/left), 1 (middle) or 2 (bottom/right). Rounded corners exist only for single lines."""
-    if border == "ascii":
-        return "+"
-    k = row * 3 + col
-    if rounded and not h2 and not v2 and k in _ROUNDED:
-        return _ROUNDED[k]
-    h, v = 3 if h2 else 1, 3 if v2 else 1
-    return _junction(v if row else 0, v if row < 2 else 0, h if col else 0, h if col < 2 else 0)
 
 
 def _junction(up: int, down: int, left: int, right: int) -> str:
@@ -744,20 +730,23 @@ def _box_chars() -> dict:
 
 _JUNCTIONS = _box_chars()
 # Junctions in reading order (top-left .. bottom-right), keyed by (horizontal double, vertical double)
-_LINE_JUNCTIONS = {(h2, v2): "".join(_box_junction("line", r, c, h2, v2, False) for r in range(3) for c in range(3))
-                   for h2 in (False, True) for v2 in (False, True)}
+_LINE_JUNCTIONS = {(h2, v2): "".join(_junction(v * bool(r), v * (r < 2), h * bool(c), h * (c < 2))
+                                     for r in range(3) for c in range(3))
+                   for h2, h in ((False, 1), (True, 3)) for v2, v in ((False, 1), (True, 3))}
 
 
-def _box_h(border: str, h2: bool) -> str:
+def _box_h(border: str, style: str) -> str:
     if border == "ascii":
-        return "=" if h2 else "-"
-    return "\u2550" if h2 else "\u2500"
+        return "-" if style == "single" else "="
+    return {"single": "\u2500", "double": "\u2550", "thick": "\u2501"}[style]
 
 
-def _box_v(border: str, v2: bool) -> str:
+def _box_v(border: str, style: str) -> str:
+    if style == "none":
+        return " "
     if border == "ascii":
         return "|"  # ASCII has no double vertical
-    return "\u2551" if v2 else "\u2502"
+    return {"single": "\u2502", "double": "\u2551", "thick": "\u2503"}[style]
 
 
 def render_gfm(cells, widths, aligns, padding, color, wrap_cells=True, eq_after=(), delim_char="-", marks=None):
@@ -798,12 +787,12 @@ def render_gfm(cells, widths, aligns, padding, color, wrap_cells=True, eq_after=
     return out
 
 
-def render_box(cells, widths, aligns, padding, border, color, h2, v2, v2_header, rounded,
-               skip_lines=frozenset(), inner=True, outer=True):
-    """h2[i]: horizontal line i is double (0 = top, i = below data row i-1); v2[k]: vertical k is double (0 = left
-    edge), and v2_header the same for the header row and the lines above and below it. skip_lines: horizontal lines
-    to leave out; inner/outer: draw the column separators and the left and right edges. An omitted separator
-    becomes a space without padding, so the cells stay apart."""
+def render_box(cells, widths, aligns, padding, border, color, h_style, v_style, v_header,
+               cell_corners="join", table_corners="join"):
+    """h_style[i]: the style of horizontal line i (0 = top, i = below data row i-1); v_style[k]: of vertical k (0 =
+    left edge), and v_header the same for the header row. A "none" line is left out: a vertical that is none on the
+    body takes no room (a space without padding, so the cells stay apart), and one only the header lacks is a
+    space there. cell_corners/table_corners "gap" leave a space where lines meet."""
     n = len(cells)
     rows = len(cells[0])
     out: list[str] = []
@@ -812,36 +801,57 @@ def render_box(cells, widths, aligns, padding, border, color, h2, v2, v2_header,
     bold = (lambda s: _ansi(s, "1")) if color else (lambda s: s)
     dim = (lambda s: _ansi(s, "2") if s else s) if color else (lambda s: s)
     gap = "" if pad else " "
+    shown = [v != "none" for v in v_style]
 
-    def shown(chars: list, inner_char: str) -> list:
-        return [("" if not outer else c) if k in (0, n) else (c if inner else inner_char) for k, c in enumerate(chars)]
-
-    def content_row(wrapped: list[list[str]], style=lambda s: s, vv=v2):
-        verts = shown([_box_v(border, v) for v in vv], gap)
+    def content_row(wrapped: list[list[str]], style=lambda s: s, vv=v_style):
+        verts = [_box_v(border, v) if shown[k] else "" if k in (0, n) else gap for k, v in enumerate(vv)]
         h = max((len(w) for w in wrapped), default=1)
         for k in range(h):
             segs = [wrapped[j][k] if k < len(wrapped[j]) else "" for j in range(n)]
             out.append(dim(verts[0]) + "".join(style(pad + cell + pad) + dim(verts[j + 1])
                                                for j, cell in enumerate(_fit_row(segs, widths, aligns))))
 
-    def border_line(i, row, vv=v2):
-        h = _box_h(border, h2[i])
-        if i in skip_lines:
+    def border_line(i, above, below):
+        if h_style[i] == "none":
             return
-        joins = shown([_box_junction(border, row, 0 if k == 0 else 2 if k == n else 1, h2[i], vv[k], rounded)
-                       for k in range(n + 1)], gap and h)
-        out.append(dim(joins[0] + "".join(h * seg[j] + joins[j + 1] for j in range(n))))
+        h = _box_h(border, h_style[i])
+        joins = []
+        runs = [h * w for w in seg]
+        for k in range(n + 1):
+            corner = k in (0, n) and i in (0, rows)
+            how = table_corners if corner else cell_corners
+            if not shown[k]:
+                if k not in (0, n):
+                    if how == "gap" and pad:  # no junction to leave out, so take the line's last char instead
+                        runs[k - 1] = runs[k - 1][:-1] + " "
+                    joins.append(" " if how == "gap" else gap and h)
+                else:
+                    joins.append("")
+                continue
+            up = above[k] if i else "none"
+            down = below[k] if i < rows else "none"
+            if up == down == "none":
+                joins.append(h)
+            elif how == "gap":
+                joins.append(" ")
+            elif border == "ascii":
+                joins.append("+")
+            elif how == "rounded" and h_style[i] == "single" and "single" in (up, down):
+                joins.append(_ROUNDED[(0 if i == 0 else 6) + (0 if k == 0 else 2)])
+            else:
+                weight = _WEIGHTS[h_style[i]]
+                joins.append(_junction(_WEIGHTS[up], _WEIGHTS[down], weight * (k > 0), weight * (k < n)))
+        out.append(dim(joins[0] + "".join(runs[j] + joins[j + 1] for j in range(n))))
 
     header_wrapped = [_wrap_cell(cells[j][0], widths[j]) for j in range(n)]
     body_wrapped = [[_wrap_cell(cells[j][r], widths[j]) for j in range(n)] for r in range(1, rows)]
 
-    # Unicode has no junction where a vertical turns from double to single, so the header's own lines take its style
-    border_line(0, 0, v2_header)
-    content_row(header_wrapped, bold, v2_header)
+    border_line(0, None, v_header)
+    content_row(header_wrapped, bold, v_header)
     for r in range(1, rows):
-        border_line(r, 1, v2_header if r == 1 else v2)
+        border_line(r, v_header if r == 1 else v_style, v_style)
         content_row(body_wrapped[r - 1])
-    border_line(rows, 2, v2_header if rows == 1 else v2)
+    border_line(rows, v_header if rows == 1 else v_style, None)
     return out
 
 
@@ -922,8 +932,8 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
         no_lines = border == "none"
         verticals = n + 1
         if border != "gfm":  # omitted verticals give their width to the cells
-            verticals -= (2 * (style.omit_outer_columns or no_lines)
-                          + (n - 1) * ((style.omit_inner_columns or no_lines) and padding))
+            verticals -= (2 * (style.outer[1] == "none" or no_lines)
+                          + (n - 1) * ((style.inner[1] == "none" or no_lines) and padding))
         overhead = verticals + 2 * n * padding
         budget = target - overhead
         if budget < sum(mins):
@@ -948,27 +958,32 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
     if border == "gfm":
         return render_gfm(cells, widths, aligns, padding, color, eq_after=eq_after,
                           delim_char="=" if delim_eq else "-", marks=None if style.alignment_marks else marks)
-    h2 = [False] * (row_count + 1)
-    h2[0] = style.outer or style.header_top
-    h2[-1] = style.outer
+    head_h, head_v, above, below = style.header
+    outer_h, outer_v = ("none", "none") if border == "none" else style.outer  # a box with every line left out
+    inner_h, inner_v = ("none", "none") if border == "none" else style.inner
+    h_style = [inner_h] * (row_count + 1)
+    h_style[0] = above or outer_h
+    h_style[-1] = outer_h
     if row_count > 1:
-        h2[1] = style.header_bottom or delim_eq
+        h_style[1] = "double" if delim_eq else below
     for r in eq_after:
-        h2[r + 1] = True
+        h_style[r + 1] = "double"
+    if below == "none" or border == "none":
+        h_style[1] = "none"
+    if border == "none":
+        h_style = ["none"] * (row_count + 1)
     right = set(style.right_cols)
     if style.auto_bold_cols:
         right |= {j for j in range(n) if _is_bold_column(cells[j][1:])}
-    v2 = [style.outer] + [j in right for j in range(n)]
-    v2[-1] = v2[-1] or style.outer
-    v2_header = [v or style.header_columns for v in v2]
-    skip = {1} if style.omit_header_border else set()
-    if style.omit_row_borders:
-        skip |= {i for i in range(2, row_count) if i - 1 not in eq_after}
-    if border == "none":  # a box with every line left out
-        return render_box(cells, widths, aligns, padding, "line", color, h2, v2, v2_header, False,
-                          set(range(row_count + 1)), False, False)
-    return render_box(cells, widths, aligns, padding, border, color, h2, v2, v2_header, style.rounded,
-                      skip, not style.omit_inner_columns, not style.omit_outer_columns)
+    v_style = [outer_v] + [inner_v] * (n - 1) + [outer_v]
+    v_header = [head_v or v for v in v_style] if border != "none" else list(v_style)
+    for vv in (v_style, v_header):
+        for j in right & set(range(n)):
+            if vv[j + 1] != "none":
+                vv[j + 1] = "double"
+    corners = "join" if border == "none" else style.table_corners
+    return render_box(cells, widths, aligns, padding, border, color, h_style, v_style, v_header,
+                      style.cell_corners, corners)
 
 
 _NUMBER_RE = re.compile(
@@ -1315,14 +1330,14 @@ def _parse_box_block(block, style):
         return None
     last = len(groups) - 1
     eq_after = {r for r in range(1, last) if double_after[r]}
-    if last >= 1 and double_after[0] and not style.header_bottom:
+    if last >= 1 and double_after[0] and style.header[3] != "double":
         eq_after.add(0)
     # a line box shows a double outer border on its bottom-left corner; an ASCII box only by a double top
     top = block[0].strip()
     if vchar == "\u2502":
         outer = block[-1].strip()[0] in "╙╚"
     else:
-        outer = style.outer or (_is_double_border(top) and not style.header_top)
+        outer = style.outer[0] == "double" or (_is_double_border(top) and style.header[2] != "double")
     if last >= 1 and double_after[last] and not outer:
         eq_after.add(last)
     ncols = len(_split_box_row(groups[0][0], vchar))
@@ -1635,7 +1650,7 @@ def main(argv=None) -> int:
     elif preset == "pad":
         style_defaults = TableStyle()
     else:
-        style_defaults = TableStyle(header_bottom=False, equals_rows=False, auto_bold_cols=False,
+        style_defaults = TableStyle(header=(None, None, None, "single"), equals_rows=False, auto_bold_cols=False,
                                     auto_align_numbers=False)
     style = _table_style(args, style_defaults)
     # tables being read back were most likely drawn with the defaults, so unset options take those
@@ -1703,20 +1718,33 @@ def _table_style(args, defaults: TableStyle) -> TableStyle:
     """TableStyle from the styling options, taking `defaults` for those not given."""
     def pick(value, default):
         return default if value is None else value
-    return TableStyle(pick(args.double_header_top, defaults.header_top),
-                      pick(args.double_header_bottom, defaults.header_bottom),
-                      pick(args.double_header_columns, defaults.header_columns),
-                      pick(args.double_equals_rows, defaults.equals_rows),
-                      pick(args.double_outer_border, defaults.outer),
-                      pick(args.rounded_corners, defaults.rounded),
-                      pick(args.double_right_cols, defaults.right_cols),
-                      pick(args.auto_double_bold_cols, defaults.auto_bold_cols),
-                      pick(args.auto_align_numbers, defaults.auto_align_numbers),
-                      pick(args.omit_header_border, defaults.omit_header_border),
-                      pick(args.omit_row_borders, defaults.omit_row_borders),
-                      pick(args.omit_inner_column_borders, defaults.omit_inner_columns),
-                      pick(args.omit_outer_column_borders, defaults.omit_outer_columns),
-                      pick(args.add_alignment_marks, defaults.alignment_marks))
+    head_h, head_v, above, below = defaults.header
+    outer, inner = list(defaults.outer), list(defaults.inner)
+    if args.double_header_top:
+        above = "double"
+    if args.double_header_bottom is not None:
+        below = "double" if args.double_header_bottom else "single"
+    if args.double_header_columns:
+        head_v = "double"
+    if args.double_outer_border is not None:
+        outer = ["double" if args.double_outer_border else "single"] * 2
+    if args.omit_header_border:
+        below = "none"
+    if args.omit_row_borders:
+        inner[0] = "none"
+    if args.omit_inner_column_borders:
+        inner[1] = "none"
+    if args.omit_outer_column_borders:
+        outer[1] = "none"
+    return TableStyle(header=(head_h, head_v, above, below), outer=tuple(outer), inner=tuple(inner),
+                      cell_corners=defaults.cell_corners,
+                      table_corners="rounded" if pick(args.rounded_corners, defaults.table_corners == "rounded")
+                      else defaults.table_corners,
+                      equals_rows=pick(args.double_equals_rows, defaults.equals_rows),
+                      right_cols=pick(args.double_right_cols, defaults.right_cols),
+                      auto_bold_cols=pick(args.auto_double_bold_cols, defaults.auto_bold_cols),
+                      auto_align_numbers=pick(args.auto_align_numbers, defaults.auto_align_numbers),
+                      alignment_marks=pick(args.add_alignment_marks, defaults.alignment_marks))
 
 
 def _line_ending(text: str) -> str:
