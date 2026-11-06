@@ -716,8 +716,9 @@ def _box_v(border: str, v2: bool) -> str:
     return "\u2551" if v2 else "\u2502"
 
 
-def render_gfm(cells, widths, aligns, padding, color, wrap_cells=True, eq_after=(), delim_char="-"):
-    """eq_after: data-row indices (0 = header) followed by a `===` separator row."""
+def render_gfm(cells, widths, aligns, padding, color, wrap_cells=True, eq_after=(), delim_char="-", marks=None):
+    """eq_after: data-row indices (0 = header) followed by a `===` separator row. marks: the delimiter row's own
+    alignments (default `aligns`), so a column aligned by its numbers keeps its colon-free delimiter."""
     n = len(cells)
     rows = len(cells[0])
     out: list[str] = []
@@ -742,7 +743,7 @@ def render_gfm(cells, widths, aligns, padding, color, wrap_cells=True, eq_after=
     emit_row(header_wrapped, bold)
     # Width-1 special case: use '-' delimeter instead of the usual ':-'
     out.append(dim("|" + "|".join(
-        pad + ((delim_char if widths[j] == 1 else _dashes(widths[j], aligns[j], delim_char))) + pad
+        pad + ((delim_char if widths[j] == 1 else _dashes(widths[j], (marks or aligns)[j], delim_char))) + pad
         for j in range(n)) + "|"))
     if 0 in eq_after:
         emit_equals()
@@ -849,6 +850,7 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
         norm.append(r[:n] + [""] * max(0, n - len(r)))
     row_count = len(norm)
     cells = [[norm[r][j] for r in range(row_count)] for j in range(n)]
+    marks = aligns
     aligns = [a if a != "auto" else "right" if style.auto_align_numbers and _is_numeric_column(cells[j][1:])
               else "left" for j, a in enumerate(aligns)]
 
@@ -886,7 +888,7 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
 
     if border in ("none", "normal"):
         return render_gfm(cells, widths, aligns, padding, color, eq_after=eq_after,
-                          delim_char="=" if delim_eq else "-")
+                          delim_char="=" if delim_eq else "-", marks=marks)
     h2 = [False] * (row_count + 1)
     h2[0] = style.outer or style.header_top
     h2[-1] = style.outer
