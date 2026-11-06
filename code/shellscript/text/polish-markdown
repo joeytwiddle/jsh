@@ -733,12 +733,6 @@ def _box_chars() -> dict:
 
 
 _JUNCTIONS = _box_chars()
-# Junctions in reading order (top-left .. bottom-right), keyed by (horizontal double, vertical double)
-_LINE_JUNCTIONS = {(h2, v2): "".join(_junction(v * bool(r), v * (r < 2), h * bool(c), h * (c < 2))
-                                     for r in range(3) for c in range(3))
-                   for h2, h in ((False, 1), (True, 3)) for v2, v in ((False, 1), (True, 3))}
-
-
 def _box_h(border: str, style: str) -> str:
     if border == "ascii":
         return "-" if style == "single" else "="
@@ -1214,7 +1208,8 @@ def _reflow_paragraph(para: list[str], target: int, wrap_text: bool,
 
 def _starts_block(line: str) -> bool:
     return (_is_list_item(line) or _is_thematic_break(line) or bool(_is_fence_open(line))
-            or line.startswith(("#", ">", "<", "+", "|", "\u2502", "\u2551")) or bool(_LINK_REF_RE.match(line))
+            or line.startswith(("#", ">", "<", "+", "|", "\u2502", "\u2551", "\u2503"))
+            or bool(_LINK_REF_RE.match(line))
             or bool(re.fullmatch(r"=+\s*", line)))
 
 
@@ -1222,15 +1217,17 @@ def _starts_block(line: str) -> bool:
 # Undo mode
 # ---------------------------------------------------------------------------
 
-_LINE_TOP = "".join(j[:3] for j in _LINE_JUNCTIONS.values()) + "\u256d\u256e\u2500\u2550"
-_LINE_BORDER = "".join(_LINE_JUNCTIONS.values()) + "\u256d\u256e\u2570\u256f\u2500\u2550"
-_LINE_LEFTS = "".join(j[0::3] for j in _LINE_JUNCTIONS.values()) + "\u256d\u2570"
-_LINE_RIGHTS = "".join(j[2::3] for j in _LINE_JUNCTIONS.values()) + "\u256e\u256f"
-_LINE_VERTS = "\u2502\u2551"
+# Every char a line box can be drawn with, by where it can appear: a junction is (up, down, left, right) weights
+_BOX_LINE_CHARS = {c: k for k, c in _JUNCTIONS.items() if (k[2] or k[3]) and sum(map(bool, k)) >= 2}
+_LINE_TOP = "".join(c for c, k in _BOX_LINE_CHARS.items() if not k[0]) + "\u256d\u256e"
+_LINE_BORDER = "".join(_BOX_LINE_CHARS) + "\u256d\u256e\u2570\u256f"
+_LINE_LEFTS = "".join(c for c, k in _BOX_LINE_CHARS.items() if not k[2] and (k[0] or k[1])) + "\u256d\u2570"
+_LINE_RIGHTS = "".join(c for c, k in _BOX_LINE_CHARS.items() if not k[3] and (k[0] or k[1])) + "\u256e\u256f"
+_LINE_VERTS = "\u2502\u2551\u2503"
 
 
 def _is_top_border(line):
-    """Return the box's vertical char ('\u2502' stands for both '\u2502' and '\u2551'), or None."""
+    """Return the box's vertical char ('\u2502' stands for any of _LINE_VERTS), or None."""
     s = line.strip()
     if s and s[0] in _LINE_LEFTS and s[-1] in _LINE_RIGHTS and all(c in _LINE_TOP for c in s):
         return "\u2502"
@@ -1333,7 +1330,7 @@ def _parse_box_block(block, style):
     if not groups:
         return None
     last = len(groups) - 1
-    eq_after = {r for r in range(1, last) if double_after[r]}
+    eq_after = {r for r in range(1, last) if double_after[r] and style.inner[0] != "double"}
     if last >= 1 and double_after[0] and style.header[3] != "double":
         eq_after.add(0)
     # a line box shows a double outer border on its bottom-left corner; an ASCII box only by a double top
