@@ -21,7 +21,7 @@ Presets (the last one given wins; any other option drops the defaults, so only w
 
 Tables:
     --pad-table-columns   --wrap-table-cells   --rewrap-table-cells (--auto-undo, then wrap)   --wrap-links (--polish)
-    -b, --border {none,normal,ascii,line}
+    -b, --border {gfm,line,ascii,none,keep}   (normal and markdown mean gfm; keep: each table's own style)
     -s, --strategy {naive,weighted,nuanced,smart}   --beam-width N   --min-col-width N
     --auto-undo         convert box tables back to Markdown before re-polishing them
 
@@ -881,9 +881,11 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
     if not wrap_cells:
         widths = list(sats)
     else:
+        no_lines = border == "none"
         verticals = n + 1
-        if border not in ("none", "normal"):  # omitted verticals give their width to the cells
-            verticals -= 2 * style.omit_outer_columns + (n - 1) * (style.omit_inner_columns and padding)
+        if border != "gfm":  # omitted verticals give their width to the cells
+            verticals -= (2 * (style.omit_outer_columns or no_lines)
+                          + (n - 1) * ((style.omit_inner_columns or no_lines) and padding))
         overhead = verticals + 2 * n * padding
         budget = target - overhead
         if budget < sum(mins):
@@ -905,7 +907,7 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
             print("\n".join(report), file=sys.stderr)
             print(f"    budget={budget} mins={mins} sats={sats}", file=sys.stderr)
 
-    if border in ("none", "normal"):
+    if border == "gfm":
         return render_gfm(cells, widths, aligns, padding, color, eq_after=eq_after,
                           delim_char="=" if delim_eq else "-", marks=None if style.alignment_marks else marks)
     h2 = [False] * (row_count + 1)
@@ -924,6 +926,9 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
     skip = {1} if style.omit_header_border else set()
     if style.omit_row_borders:
         skip |= {i for i in range(2, row_count) if i - 1 not in eq_after}
+    if border == "none":  # a box with every line left out
+        return render_box(cells, widths, aligns, padding, "line", color, h2, v2, v2_header, False,
+                          set(range(row_count + 1)), False, False)
     return render_box(cells, widths, aligns, padding, border, color, h2, v2, v2_header, style.rounded,
                       skip, not style.omit_inner_columns, not style.omit_outer_columns)
 
@@ -957,7 +962,8 @@ def _is_bold(cell: str) -> bool:
 def process(text: str, target: int, strategy: str, beam_width: int,
             min_col_width: int, debug: bool, border: str, color: bool,
             pad: bool, wrap_cells: bool, wrap_text: bool,
-            unwrap_text: bool, style: TableStyle = TableStyle(), tables: bool = True) -> str:
+            unwrap_text: bool, style: TableStyle = TableStyle(), tables: bool = True, kinds=None) -> str:
+    """kinds: for border "keep", the border style of the table starting at each line index (others are gfm)."""
     lines = text.split("\n")
     i = _front_matter_end(lines)
     out: list[str] = lines[:i]
@@ -987,8 +993,9 @@ def process(text: str, target: int, strategy: str, beam_width: int,
             while j < len(lines) and looks_like_row(lines[j]):
                 block.append(lines[j])
                 j += 1
+            own = (kinds or {}).get(i, "gfm") if border == "keep" else border
             out.extend(reformat_block(block, target, strategy, beam_width, min_col_width,
-                                      debug, border, color, pad, wrap_cells, style) if tables else block)
+                                      debug, own, color, pad, wrap_cells, style) if tables else block)
             i = j
             continue
         if wrap_text or unwrap_text:
@@ -1316,7 +1323,8 @@ def _render_standard(cells, eq_after):
     return render_gfm(cells, widths, ["auto"] * n, 1, False, wrap_cells=False, eq_after=eq_after)
 
 
-def process_undo(text, target=80, wrap_text=False, unwrap_text=False, style=TableStyle()):
+def process_undo(text, target=80, wrap_text=False, unwrap_text=False, style=TableStyle(), kinds=None):
+    """kinds: if given, filled with the border style ("line" or "ascii") of each table converted, by output line."""
     lines = text.split("\n")
     i = _front_matter_end(lines)
     out = lines[:i]
@@ -1340,6 +1348,8 @@ def process_undo(text, target=80, wrap_text=False, unwrap_text=False, style=Tabl
             block = lines[i:j]
             parsed = _parse_box_block(block, style)
             if parsed is not None:
+                if kinds is not None:
+                    kinds[len(out)] = "line" if _is_top_border(line) == "\u2502" else "ascii"
                 out.extend(_render_standard(*parsed))
                 i = j
                 continue
@@ -1413,7 +1423,7 @@ def main(argv=None) -> int:
                          help="change nothing: tables are still recognised, so text options skip them. Any table "
                               "option then formats tables, from no padding, no wrapping and GFM borders")
     presets.add_argument("--pad", dest="preset", action="store_const", const="pad",
-                         help="padding on, wrapping off, borders off; "
+                         help="padding on, wrapping off, gfm borders; "
                               "produces legal markdown")
 
     table_opts = parser.add_argument_group("tables (override the preset)")
@@ -1426,11 +1436,13 @@ def main(argv=None) -> int:
     table_opts.add_argument("--rewrap-table-cells", action="store_true", default=None,
                             help="--auto-undo then --wrap-table-cells: rejoin the lines of already-polished "
                                  "cells, then wrap them again (what --polish does)")
-    table_opts.add_argument("-b", "--border",
-                            choices=["none", "normal", "ascii", "line"],
-                            default=None,
-                            help="border style: none/normal (GFM pipe table), ascii (+,-,|), line "
-                                 "(box-drawing). Default from preset (line for --polish, none for --pad and no preset)")
+    table_opts.add_argument("-b", "--border", type=str.lower, choices=list(BORDERS), default=None,
+                            metavar="{gfm,line,ascii,none,keep}",
+                            help="border style: gfm (pipe table; also called normal or markdown), line "
+                                 "(box-drawing), ascii (+,-,|), none (no lines: aligned columns only, so not "
+                                 "Markdown), or keep (each table as it came: box tables keep their line or ascii "
+                                 "style, others gfm). Default from preset (line for --polish, gfm for --pad and "
+                                 "no preset)")
     table_opts.add_argument("-s", "--strategy", choices=sorted(STRATEGIES), default="smart",
                             help="column-balancing strategy (default: smart)")
     table_opts.add_argument("--beam-width", type=int, default=64,
@@ -1524,11 +1536,11 @@ def main(argv=None) -> int:
     tables = True
     highlight = False
     if preset is None:
-        pad, wrap, border_default, text_steps = False, False, "none", set()
+        pad, wrap, border_default, text_steps = False, False, "gfm", set()
         tables = bool(args.rewrap_table_cells) or any(
             v is not None for v in (args.pad_table_columns, args.wrap_table_cells, args.border))
     elif preset == "pad":
-        pad, wrap, border_default, text_steps = True, False, "none", set()
+        pad, wrap, border_default, text_steps = True, False, "gfm", set()
     else:
         pad, wrap, border_default, text_steps = True, True, "line", {"unwrap", "wrap"}
         highlight = not args.undo
@@ -1549,9 +1561,7 @@ def main(argv=None) -> int:
         wrap = True
     if args.wrap_table_cells is not None:
         wrap = args.wrap_table_cells
-    border = args.border if args.border is not None else border_default
-    if border == "normal":
-        border = "none"
+    border = BORDERS[args.border] if args.border is not None else border_default
 
     global _KEEP_LINKS
     _KEEP_LINKS = not (preset == "polish" if args.wrap_links is None else args.wrap_links)
@@ -1592,13 +1602,14 @@ def main(argv=None) -> int:
     if args.undo:
         result = process_undo(text, target, wrap_text, unwrap, read_style)
     else:
+        kinds: dict = {}
         if auto_undo:
             # Pre-process: convert any box tables back to plain markdown so the
             # normal table detection can re-polish them.
-            text = process_undo(text, target, False, False, read_style)
+            text = process_undo(text, target, False, False, read_style, kinds)
         result = process(text, target, args.strategy, args.beam_width,
                          args.min_col_width, args.debug, border, own_color,
-                         pad, wrap, wrap_text, unwrap, style, tables)
+                         pad, wrap, wrap_text, unwrap, style, tables, kinds)
     if eol != "\n":
         result = result.replace("\n", eol)
     data = result.encode("utf-8", "surrogateescape")
@@ -1642,6 +1653,9 @@ examples:
 TUNING_OPTIONS = {"file", "columns", "color", "color_tables", "wrap_links", "debug", "strategy", "beam_width", "min_col_width"}
 
 HIGHLIGHTERS = ("bat", "pygmentize", "highlight")
+
+BORDERS = {"gfm": "gfm", "normal": "gfm", "markdown": "gfm", "line": "line", "ascii": "ascii", "none": "none",
+           "keep": "keep"}
 
 
 def _table_style(args, defaults: TableStyle) -> TableStyle:
