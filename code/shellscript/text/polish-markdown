@@ -12,6 +12,7 @@ General:
     -C, --columns N     target width: -C > $COLUMNS > `tput cols` > 80
     -u, --undo          convert box tables back to plain Markdown
     --debug             print per-table widths/heights to stderr
+    --help-examples     draw a sample table and text with common options (paged, like --help)
 
 Options are read left to right; later ones overwrite earlier ones. Presets set every option not marked [tuning]
 in --help, and naming any such option starts you from --no-polish instead of --polish.
@@ -53,6 +54,7 @@ Output:
 from __future__ import annotations
 
 import argparse
+import io
 import math
 import os
 import re
@@ -1471,6 +1473,21 @@ class _StyleBoolOp(argparse.BooleanOptionalAction):
         namespace.style_ops = list(getattr(namespace, "style_ops", None) or []) + [("auto_bold_cols", on)]
 
 
+class _PagedParser(argparse.ArgumentParser):
+    """--help goes through a pager, as `git ... --help` does."""
+    def print_help(self, file=None):
+        _page(self.format_help())
+
+
+class _HelpExamples(argparse.Action):
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, default=argparse.SUPPRESS, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        _page(_examples_text(resolve_columns(None)))
+        parser.exit()
+
+
 class _Op(argparse.Action):
     """Records (dest, value) in args.ops, so the formatting options apply in command-line order."""
     def __init__(self, option_strings, dest, nargs=None, const=None, **kwargs):
@@ -1514,7 +1531,7 @@ def _choice(*names):
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = _PagedParser(
         prog="polish-markdown",
         usage="%(prog)s [options] [FILE]",
         epilog=EXAMPLES_HELP,
@@ -1533,6 +1550,9 @@ def main(argv=None) -> int:
                              "(combine with a text option for prose)")
     parser.add_argument("--debug", action="store_true",
                         help="print per-table widths/heights for all strategies to stderr")
+    parser.add_argument("--help-examples", action=_HelpExamples,
+                        help="draw a sample table with each border shortcut and common option, and sample text "
+                             "with the text options, then exit")
 
     presets = parser.add_argument_group(
         "presets (each sets every option not marked [tuning]; options after it change those settings)")
@@ -1764,7 +1784,34 @@ examples:
   polish-markdown --undo polished.md              turn box tables back into plain Markdown
   polish-markdown --no-polish notes.md            get the input back, byte for byte: a base to add options to
   polish-markdown --minimalist-borders notes.md   use more minimalist table borders
+
+  polish-markdown --help-examples                 see what the border shortcuts and text options look like
 """
+
+EXAMPLE_TABLE = "| Item | Qty | Note |\n|---|---|---|\n| apple | 3 | crisp |\n| pear | 12 | soft and sweet |\n"
+
+# (title, options); "--undo" is given the first one's output
+TABLE_EXAMPLES = [
+    ("(no options) = --polish", ""), ("--pad", "--pad"), ("--pad --add-alignment-marks", "--pad --add-alignment-marks"),
+    ("--no-polish (input unchanged)", "--no-polish"), ("--polish -b ascii", "--polish -b ascii"), ("--polish -b none", "--polish -b none"),
+    ("--minimalist-borders", "--minimalist-borders"), ("--minimalist-flat-borders", "--minimalist-flat-borders"),
+    ("--simple-borders", "--simple-borders"), ("--rounded-corners", "--rounded-corners"),
+    ("--border-style-outer thick", "--border-style-outer thick"),
+    ("--border-style-outer double", "--border-style-outer double"),
+    ("--border-style-header thick", "--border-style-header thick"),
+    ("--border-style-inner none,single", "--border-style-inner none,single"),
+    ("--double-right-cols 1", "--double-right-cols 1"), ("--undo (of the first one)", "--undo"),
+]
+
+EXAMPLE_TEXT = ("A paragraph that an editor\nhard-wrapped at a narrow\nwidth, long ago.\n\n"
+                "- a list item that also\n  wrapped onto two lines\n")
+
+# (title, options, input); input "pasted" is a polished table and paragraph, as copied from a terminal
+TEXT_EXAMPLES = [
+    ("the sample text", None, "text"), ("--unwrap-text", "--unwrap-text", "text"),
+    ("--rewrap-text -C 50", "--rewrap-text -C 50", "text"),
+    ("pasted from a terminal", None, "pasted"), ("--undo --unwrap-text (of that)", "--undo --unwrap-text", "pasted"),
+]
 
 # Options that only tune a value, so passing them keeps the defaults (style_ops: --border-style-* and the shortcuts)
 TUNING_OPTIONS = {"file", "columns", "color", "color_tables", "wrap_links", "debug", "strategy", "beam_width",
@@ -1888,6 +1935,60 @@ def _find_andre_simon_highlight():
         if re.search(r"Andr[eé] Simon", out):
             return exe
     return None
+
+
+def _examples_text(width: int) -> str:
+    """--help-examples: the samples drawn by this version, so they always match the code."""
+    polished = _render("", EXAMPLE_TABLE)
+    tables = [[f"$ {title}", *_render(opts, polished if opts == "--undo" else EXAMPLE_TABLE).splitlines()]
+              for title, opts in TABLE_EXAMPLES]
+    inputs = {"text": EXAMPLE_TEXT, "pasted": polished + "\n" + EXAMPLE_TEXT.split("\n\n")[0] + "\n"}
+    texts = [[f"$ {title}" if opts else f"{title}:", *(inputs[src] if opts is None else _render(opts, inputs[src]))
+              .splitlines()] for title, opts, src in TEXT_EXAMPLES]
+    return ("Tables: each is the sample table, drawn with the options above it (at -C 40)\n\n"
+            + _grid(tables, width) + "\nText: each is the sample text, with the options above it (at -C 40 unless given)\n\n"
+            + _grid(texts, width))
+
+
+def _render(options: str, text: str) -> str:
+    """Output of `polish-markdown --color never -C 40 OPTIONS` for `text`, run in this process."""
+    stdin, stdout = sys.stdin, sys.stdout
+    out = io.BytesIO()
+    try:
+        sys.stdin = io.TextIOWrapper(io.BytesIO(text.encode()))
+        sys.stdout = io.TextIOWrapper(out)
+        main(["--color", "never", "-C", "40", *options.split()])
+        sys.stdout.flush()
+        return out.getvalue().decode()
+    finally:
+        sys.stdin, sys.stdout = stdin, stdout
+
+
+def _grid(cells: list, width: int) -> str:
+    """Lay out `cells` (each a list of lines) side by side, as many to a row as fit in `width`, up to 4."""
+    col = max(_width(line) for cell in cells for line in cell) + 3
+    per_row = max(1, min(4, (width + 3) // col))
+    rows = []
+    for r in range(0, len(cells), per_row):
+        row = cells[r:r + per_row]
+        for i in range(max(len(cell) for cell in row)):
+            parts = [cell[i] if i < len(cell) else "" for cell in row]
+            rows.append("".join(p + " " * (col - _width(p)) for p in parts).rstrip())
+        rows.append("")
+    return "\n".join(rows) + "\n"
+
+
+def _page(text: str):
+    """Print `text` through $PAGER (default `less`, with LESS=FRX unless set, as git does) when on a terminal."""
+    if sys.stdout.isatty():
+        env = {**os.environ, "LESS": os.environ.get("LESS", "FRX")}
+        try:
+            if subprocess.run(os.environ.get("PAGER") or "less", shell=True, input=text.encode(),
+                              env=env).returncode != 127:
+                return
+        except OSError:
+            pass
+    sys.stdout.write(text)
 
 
 if __name__ == "__main__":
