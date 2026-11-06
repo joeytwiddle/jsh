@@ -29,7 +29,7 @@ Table styling (box borders):
     --double-header-top   --double-header-bottom (preset)   --double-header-columns
     --double-equals-rows (preset)   a `|===|===|` row draws a double line
     --double-outer-border   --rounded-corners   --double-right-cols LIST (e.g. 1,3-4)
-    --auto-double-bold-cols (preset)   --auto-align-numbers (preset)
+    --auto-double-bold-cols (preset)   --auto-align-numbers (preset)   --add-alignment-marks (--polish)
     --omit-header-border   --omit-row-borders   --omit-inner-column-borders   --omit-outer-column-borders
 
 Text:
@@ -687,6 +687,7 @@ class TableStyle:
     omit_row_borders: bool = False
     omit_inner_columns: bool = False
     omit_outer_columns: bool = False
+    alignment_marks: bool = False
 
 
 # Junctions in reading order (top-left .. bottom-right), keyed by (horizontal double, vertical double).
@@ -906,7 +907,7 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
 
     if border in ("none", "normal"):
         return render_gfm(cells, widths, aligns, padding, color, eq_after=eq_after,
-                          delim_char="=" if delim_eq else "-", marks=marks)
+                          delim_char="=" if delim_eq else "-", marks=None if style.alignment_marks else marks)
     h2 = [False] * (row_count + 1)
     h2[0] = style.outer or style.header_top
     h2[-1] = style.outer
@@ -1464,6 +1465,9 @@ def main(argv=None) -> int:
     styling.add_argument("--auto-align-numbers", action=argparse.BooleanOptionalAction, default=None,
                          help="right-align columns whose delimiter has no colons when at least 75%% of their "
                               "body cells are numbers (on in presets)")
+    styling.add_argument("--add-alignment-marks", action=argparse.BooleanOptionalAction, default=None,
+                         help="write each column's alignment into the delimiter row of pipe tables, as `:---` or, "
+                              "for a number column, `---:` (default: on for --polish)")
     styling.add_argument("--auto-double-bold-cols", action=argparse.BooleanOptionalAction, default=None,
                          help="also give a double right line to columns whose body cells are all **bold** or "
                               "empty, with at least one bold (on in presets)")
@@ -1568,8 +1572,14 @@ def main(argv=None) -> int:
     own_color = color and bool(args.color_tables) and highlighter is None
     if args.color_tables and highlighter:
         print("polish-markdown: --color-tables is ignored while highlighting", file=sys.stderr)
-    style = _table_style(args, TableStyle() if preset else TableStyle(False, False, False, False, False, False,
-                                                                       frozenset(), False, False))
+    if preset == "polish":
+        style_defaults = TableStyle(alignment_marks=True)
+    elif preset == "pad":
+        style_defaults = TableStyle()
+    else:
+        style_defaults = TableStyle(header_bottom=False, equals_rows=False, auto_bold_cols=False,
+                                    auto_align_numbers=False)
+    style = _table_style(args, style_defaults)
     # tables being read back were most likely drawn with the defaults, so unset options take those
     read_style = _table_style(args, TableStyle())
     if args.undo:
@@ -1595,7 +1605,7 @@ DEFAULTS_HELP = """\
 defaults:
   With no options, it runs as --polish, which means:
     --pad-table-columns --rewrap-table-cells --wrap-links --border line
-    --double-header-bottom --double-equals-rows --auto-double-bold-cols --auto-align-numbers
+    --double-header-bottom --double-equals-rows --auto-double-bold-cols --auto-align-numbers --add-alignment-marks
     --rewrap-text --highlight (when a highlighter is installed and color is on)
   Any option drops all of these, so only what you name applies; add --polish or --pad to start from a preset.
   Exceptions, which keep the defaults: -C, --color, --color-tables, --wrap-links, --debug, -s, --beam-width, --min-col-width
@@ -1604,7 +1614,9 @@ defaults:
 EXAMPLES_HELP = """\
 examples:
   polish-markdown notes.md                        pretty display, for reading in a terminal
-  polish-markdown --pad notes.md > tidy.md        the same Markdown back, with table columns padded to line up
+  polish-markdown --pad --add-alignment-marks notes.md > tidied.md
+                                                  get the same Markdown back, but with tables padded,
+                                                  and each column's alignment written into its delimiter row
   polish-markdown --rewrap-text -C 100 notes.md   rewrap prose to 100 columns, leaving tables alone
   polish-markdown --undo polished.md              turn box tables back into plain Markdown
   polish-markdown --polish --omit-row-borders --omit-outer-column-borders notes.md
@@ -1633,7 +1645,8 @@ def _table_style(args, defaults: TableStyle) -> TableStyle:
                       pick(args.omit_header_border, defaults.omit_header_border),
                       pick(args.omit_row_borders, defaults.omit_row_borders),
                       pick(args.omit_inner_column_borders, defaults.omit_inner_columns),
-                      pick(args.omit_outer_column_borders, defaults.omit_outer_columns))
+                      pick(args.omit_outer_column_borders, defaults.omit_outer_columns),
+                      pick(args.add_alignment_marks, defaults.alignment_marks))
 
 
 def _highlighter_cmd(choice: str):
