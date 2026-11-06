@@ -36,7 +36,7 @@ Text:
     Naming one replaces the preset's choice; --no-wrap-text or --no-unwrap-text removes one step.
 
 Output:
-    --color {auto,always,never}
+    --color {auto,always,never}   --color-tables (off: see --help for its caveats)
     --highlight   --highlighter {auto,bat,pygmentize,highlight}
 """
 
@@ -1447,9 +1447,15 @@ def main(argv=None) -> int:
 
     output = parser.add_argument_group("output")
     output.add_argument("--color", choices=["auto", "always", "never"], default="auto",
-                        help="ANSI color mode (bold header, dim borders/delimiter). "
+                        help="ANSI color mode, for --highlight and --color-tables. "
                              "auto: color iff stdout is a TTY, honoring NO_COLOR / "
                              "CLICOLOR / CLICOLOR_FORCE")
+    output.add_argument("--color-tables", action="store_true", default=None,
+                        help="bold table headers and dim borders (default: off). Caveats: the ANSI codes sit "
+                             "inside the Markdown, so highlighters mis-parse them (bat reads one before a "
+                             "`](url)` as a link and garbles the row), and tools that count characters "
+                             "misalign. So it turns the default highlighting off, and is ignored with "
+                             "--highlight")
     output.add_argument("--highlight", action=argparse.BooleanOptionalAction, default=None,
                         help="pipe the result through a Markdown syntax highlighter (default: on for "
                              "--polish when one is installed and color is on)")
@@ -1510,13 +1516,16 @@ def main(argv=None) -> int:
 
     color = resolve_color(args.color)
     named_highlighter = args.highlighter is not None
-    want = args.highlight if args.highlight is not None else (highlight or named_highlighter)
+    want = args.highlight if args.highlight is not None else (
+        (highlight and not args.color_tables) or named_highlighter)
     highlighter = _highlighter_cmd(args.highlighter or "auto") if want and color else None
     if want and color and highlighter is None and (args.highlight or named_highlighter):
         print(f"polish-markdown: no highlighter found ({args.highlighter}); printing without highlighting",
               file=sys.stderr)
     # highlighters mis-parse our ANSI codes (e.g. bat reads `ESC[0m #1](url)` as a link and splits the code)
-    own_color = color and highlighter is None
+    own_color = color and bool(args.color_tables) and highlighter is None
+    if args.color_tables and highlighter:
+        print("polish-markdown: --color-tables is ignored while highlighting", file=sys.stderr)
     style = _table_style(args, TableStyle() if preset else TableStyle(False, False, False, False, False, False,
                                                                        frozenset(), False, False))
     # tables being read back were most likely drawn with the defaults, so unset options take those
@@ -1547,11 +1556,11 @@ defaults:
     --double-header-bottom --double-equals-rows --auto-double-bold-cols --auto-align-numbers
     --rewrap-text --highlight (when a highlighter is installed and color is on)
   Any option drops all of these, so only what you name applies; add --polish or --pad to start from a preset.
-  Exceptions, which keep the defaults: -C, --color, --wrap-links, --debug, -s, --beam-width, --min-col-width
+  Exceptions, which keep the defaults: -C, --color, --color-tables, --wrap-links, --debug, -s, --beam-width, --min-col-width
 """
 
 # Options that only tune a value, so passing them keeps the defaults
-TUNING_OPTIONS = {"file", "columns", "color", "wrap_links", "debug", "strategy", "beam_width", "min_col_width"}
+TUNING_OPTIONS = {"file", "columns", "color", "color_tables", "wrap_links", "debug", "strategy", "beam_width", "min_col_width"}
 
 HIGHLIGHTERS = ("bat", "pygmentize", "highlight")
 
