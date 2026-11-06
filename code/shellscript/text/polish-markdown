@@ -731,11 +731,8 @@ def render_gfm(cells, widths, aligns, padding, color, wrap_cells=True, eq_after=
     def emit_row(wrapped: list[list[str]], style=lambda s: s):
         h = max((len(w) for w in wrapped), default=1)
         for k in range(h):
-            row = "|"
-            for j in range(n):
-                seg = wrapped[j][k] if k < len(wrapped[j]) else ""
-                row += style(pad + _align(seg, widths[j], aligns[j]) + pad) + "|"
-            out.append(row)
+            segs = [wrapped[j][k] if k < len(wrapped[j]) else "" for j in range(n)]
+            out.append("|" + "".join(style(pad + cell + pad) + "|" for cell in _fit_row(segs, widths, aligns)))
 
     def emit_equals():
         out.append(dim("|" + "|".join(pad + "=" * widths[j] + pad for j in range(n)) + "|"))
@@ -770,11 +767,9 @@ def render_box(cells, widths, aligns, padding, border, color, h2, v2, v2_header,
         verts = [_box_v(border, v) for v in vv]
         h = max((len(w) for w in wrapped), default=1)
         for k in range(h):
-            row = dim(verts[0])
-            for j in range(n):
-                seg_ = wrapped[j][k] if k < len(wrapped[j]) else ""
-                row += style(pad + _align(seg_, widths[j], aligns[j]) + pad) + dim(verts[j + 1])
-            out.append(row)
+            segs = [wrapped[j][k] if k < len(wrapped[j]) else "" for j in range(n)]
+            out.append(dim(verts[0]) + "".join(style(pad + cell + pad) + dim(verts[j + 1])
+                                               for j, cell in enumerate(_fit_row(segs, widths, aligns))))
 
     def border_line(i, row, vv=v2):
         h = _box_h(border, h2[i])
@@ -792,6 +787,19 @@ def render_box(cells, widths, aligns, padding, border, color, h2, v2, v2_header,
         border_line(r, 1, v2_header if r == 1 else v2)
         content_row(body_wrapped[r - 1])
     border_line(rows, 2, v2_header if rows == 1 else v2)
+    return out
+
+
+def _fit_row(segs: list, widths: list, aligns: list) -> list:
+    """Align one line's cell segments. A segment wider than its column (an unbreakable link) takes its excess from
+    the spare spaces of the cells after it, so the later borders line up again."""
+    out = []
+    debt = 0
+    for seg, width, align in zip(segs, widths, aligns):
+        slack = width - _width(seg)
+        take = min(debt, max(0, slack))
+        out.append(_align(seg, width - take, align))
+        debt += max(0, -slack) - take
     return out
 
 
