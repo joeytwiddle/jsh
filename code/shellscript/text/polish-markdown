@@ -1365,6 +1365,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="polish-markdown",
         usage="%(prog)s [options] [FILE]",
+        epilog=EXAMPLES_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=DEFAULTS_HELP + (
             "\nReflow Markdown text paragraphs and pipe tables to a target width. Tables can be padded, "
@@ -1567,6 +1568,14 @@ defaults:
     --rewrap-text --highlight (when a highlighter is installed and color is on)
   Any option drops all of these, so only what you name applies; add --polish or --pad to start from a preset.
   Exceptions, which keep the defaults: -C, --color, --color-tables, --wrap-links, --debug, -s, --beam-width, --min-col-width
+"""
+
+EXAMPLES_HELP = """\
+examples:
+  polish-markdown notes.md                        pretty display, for reading in a terminal
+  polish-markdown --pad notes.md > tidy.md        the same Markdown back, with table columns padded to line up
+  polish-markdown --rewrap-text -C 100 notes.md   rewrap prose to 100 columns, leaving tables alone
+  polish-markdown --undo polished.md              turn box tables back into plain Markdown
 """
 
 # Options that only tune a value, so passing them keeps the defaults
