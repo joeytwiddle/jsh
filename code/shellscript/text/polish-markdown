@@ -13,10 +13,13 @@ General:
     -u, --undo          convert box tables back to plain Markdown
     --debug             print per-table widths/heights to stderr
 
-Presets (the last one given wins; any other option drops the defaults, so only what you name applies):
+Options are read left to right; later ones overwrite earlier ones. Presets set every option not marked [tuning]
+in --help, and naming any such option starts you from --no-polish instead of --polish.
+
+Presets:
     --polish            tables padded, cell-wrapped, line borders; text rewrapped; highlighted (the default)
     --pad               tables padded only (legal Markdown); text untouched
-    --no-polish         change nothing (tables are still recognised, so text options skip them);
+    --no-polish, --reset  change nothing (tables are still recognised, so text options skip them);
                         then enable options one by one
 
 Border shortcuts (each only sets --border-style-* options):
@@ -1468,6 +1471,27 @@ class _StyleBoolOp(argparse.BooleanOptionalAction):
         namespace.style_ops = list(getattr(namespace, "style_ops", None) or []) + [("auto_bold_cols", on)]
 
 
+class _Op(argparse.Action):
+    """Records (dest, value) in args.ops, so the formatting options apply in command-line order."""
+    def __init__(self, option_strings, dest, nargs=None, const=None, **kwargs):
+        super().__init__(option_strings, dest, nargs=0 if const is not None else nargs, const=const, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        _record(namespace, self.dest, self.const if self.nargs == 0 else values)
+
+
+class _BoolOp(argparse.BooleanOptionalAction):
+    """An on/off option, with a --no- form, recorded like _Op."""
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, values, option_string)
+        _record(namespace, self.dest, getattr(namespace, self.dest))
+
+
+def _record(namespace, dest: str, value):
+    setattr(namespace, dest, value)
+    namespace.ops = [*(getattr(namespace, "ops", None) or []), (dest, value)]
+
+
 def _line_styles(count: int):
     """argparse type: up to `count` comma-separated line styles, each missing one copying the one before."""
     def parse(spec: str) -> tuple:
@@ -1510,14 +1534,15 @@ def main(argv=None) -> int:
     parser.add_argument("--debug", action="store_true",
                         help="print per-table widths/heights for all strategies to stderr")
 
-    presets = parser.add_argument_group("presets (the last one given wins)")
-    presets.add_argument("--polish", dest="preset", action="store_const", const="polish", default=None,
+    presets = parser.add_argument_group(
+        "presets (each sets every option not marked [tuning]; options after it change those settings)")
+    presets.add_argument("--polish", dest="preset", action=_Op, const="polish", default=None,
                          help="tables padded, cell-wrapped, line borders; text rewrapped; output highlighted "
-                              "(the default, until any other option is given)")
-    presets.add_argument("--no-polish", dest="preset", action="store_const", const="none",
+                              "(the default, unless an option not marked [tuning] is given)")
+    presets.add_argument("--no-polish", "--reset", dest="preset", action=_Op, const="none",
                          help="change nothing: tables are still recognised, so text options skip them. Any table "
                               "option then formats tables, from no padding, no wrapping and GFM borders")
-    presets.add_argument("--pad", dest="preset", action="store_const", const="pad",
+    presets.add_argument("--pad", dest="preset", action=_Op, const="pad",
                          help="padding on, wrapping off, gfm borders; "
                               "produces legal markdown")
 
@@ -1539,14 +1564,14 @@ def main(argv=None) -> int:
     shortcuts.add_argument("--no-rounded-corners", action=_StyleOp, nargs=0, ops=[("table_corners", "join")],
                            help="square outer corners (the default)")
 
-    layout = parser.add_argument_group("tables: layout (override the preset)")
-    layout.add_argument("--pad-table-columns", action=argparse.BooleanOptionalAction,
+    layout = parser.add_argument_group("tables: layout")
+    layout.add_argument("--pad-table-columns", action=_BoolOp,
                         default=None,
                         help="force column padding on or off")
-    layout.add_argument("--wrap-table-cells", action=argparse.BooleanOptionalAction,
+    layout.add_argument("--wrap-table-cells", action=_BoolOp,
                         default=None,
                         help="force cell word-wrapping on or off (off = saturated widths)")
-    layout.add_argument("--rewrap-table-cells", action="store_true", default=None,
+    layout.add_argument("--rewrap-table-cells", action=_Op, const=True, default=None,
                         help="--auto-undo then --wrap-table-cells: rejoin the lines of already-polished "
                              "cells, then wrap them again (what --polish does)")
     layout.add_argument("--wrap-links", action=argparse.BooleanOptionalAction, default=None,
@@ -1558,28 +1583,28 @@ def main(argv=None) -> int:
                         help="beam width for the smart search (default: 64)")
     layout.add_argument("--min-col-width", type=int, default=2,
                         help="minimum column width (default: 2)")
-    layout.add_argument("--auto-undo", action=argparse.BooleanOptionalAction,
+    layout.add_argument("--auto-undo", action=_BoolOp,
                         default=None,
                         help="before polishing, auto-convert any box-drawing "
                              "tables in the input back to plain markdown so they "
                              "can be re-formatted (default: on, unless tables are "
                              "left alone). Use --no-auto-undo to leave box tables untouched.")
-    layout.add_argument("--double-equals-rows", action=argparse.BooleanOptionalAction, default=None,
+    layout.add_argument("--double-equals-rows", action=_BoolOp, default=None,
                         help="treat a row of `===` cells as a double line between its neighbours, and a `===` "
                              "delimiter row as a double line below the header (on in presets)")
 
     alignment = parser.add_argument_group("tables: alignment")
-    alignment.add_argument("--auto-align-numbers", action=argparse.BooleanOptionalAction, default=None,
+    alignment.add_argument("--auto-align-numbers", action=_BoolOp, default=None,
                            help="right-align columns whose delimiter has no colons when at least 75%% of their "
                                 "body cells are numbers (on in presets)")
-    alignment.add_argument("--add-alignment-marks", action=argparse.BooleanOptionalAction, default=None,
+    alignment.add_argument("--add-alignment-marks", action=_BoolOp, default=None,
                            help="write each column's alignment into the delimiter row of pipe tables, as `:---` or, "
                                 "for a number column, `---:` (default: on for --polish)")
 
     display_only = ("Styles without a frame or inner verticals, or with gaps, are for display only:\n"
                     "--undo and auto-undo can't read them back.")
     borders = parser.add_argument_group("borders (box tables)", display_only)
-    borders.add_argument("-b", "--border", type=str.lower, choices=list(BORDERS), default=None,
+    borders.add_argument("-b", "--border", action=_Op, type=str.lower, choices=list(BORDERS), default=None,
                          metavar="{gfm,line,ascii,none,keep}",
                          help="border style: gfm (pipe table; also called normal or markdown), line "
                               "(box-drawing), ascii (+,-,|), none (no lines: aligned columns only, so not "
@@ -1606,14 +1631,14 @@ def main(argv=None) -> int:
                          help="also give a double right line to columns whose body cells are all **bold** or "
                               "empty, with at least one bold (on in presets)")
 
-    text_opts = parser.add_argument_group("text (override the preset)")
-    text_opts.add_argument("--unwrap-text", action=argparse.BooleanOptionalAction, default=None,
+    text_opts = parser.add_argument_group("text")
+    text_opts.add_argument("--unwrap-text", action=_BoolOp, default=None,
                            help="join text paragraph lines into single lines "
                                 "(box tables are left intact)")
-    text_opts.add_argument("--wrap-text", action=argparse.BooleanOptionalAction, default=None,
+    text_opts.add_argument("--wrap-text", action=_BoolOp, default=None,
                            help="reflow text paragraphs to target width, joining their lines first "
                                 "(GFM paragraph rules; box tables are left intact)")
-    text_opts.add_argument("--rewrap-text", action="store_true", default=None,
+    text_opts.add_argument("--rewrap-text", action=_Op, const=True, default=None,
                            help="--unwrap-text then --wrap-text (default for --polish)")
 
     output = parser.add_argument_group("output")
@@ -1627,12 +1652,16 @@ def main(argv=None) -> int:
                              "`](url)` as a link and garbles the row), and tools that count characters "
                              "misalign. So it turns the default highlighting off, and is ignored with "
                              "--highlight")
-    output.add_argument("--highlight", action=argparse.BooleanOptionalAction, default=None,
+    output.add_argument("--highlight", action=_BoolOp, default=None,
                         help="pipe the result through a Markdown syntax highlighter (default: on for "
                              "--polish when one is installed and color is on)")
     output.add_argument("--highlighter", choices=["auto"] + list(HIGHLIGHTERS), default=None,
                         help="which highlighter; auto picks the first installed of "
                              f"{', '.join(HIGHLIGHTERS)}. Naming one turns --highlight on")
+    parser.set_defaults(ops=None)
+    for action in parser._actions:
+        if action.dest in TUNING_OPTIONS and action.option_strings and action.help:
+            action.help += " [tuning]"
     args = parser.parse_args(argv)
 
     if args.beam_width < 1:
@@ -1640,40 +1669,17 @@ def main(argv=None) -> int:
     if args.min_col_width < 1:
         parser.error("--min-col-width must be >= 1")
 
-    # unset options are None; any set one (bar the tuning ones) drops the --polish default
-    options_given = any(v is not None for k, v in vars(args).items() if k not in TUNING_OPTIONS)
-    preset = args.preset or (None if options_given else "polish")
-    if preset == "none":
-        preset = None
-    tables = True
-    highlight = False
-    if preset is None:
-        pad, wrap, border_default, text_steps = False, False, "gfm", set()
-        tables = bool(args.rewrap_table_cells) or any(
-            v is not None for v in (args.pad_table_columns, args.wrap_table_cells, args.border))
-    elif preset == "pad":
-        pad, wrap, border_default, text_steps = True, False, "gfm", set()
-    else:
-        pad, wrap, border_default, text_steps = True, True, "line", {"unwrap", "wrap"}
-        highlight = not args.undo
-    # naming a text step replaces the preset's; --no-* removes one
-    named = {"unwrap": args.unwrap_text, "wrap": args.wrap_text}
-    if args.rewrap_text:
-        text_steps = {"unwrap", "wrap"}
-    elif args.undo or True in named.values():
-        text_steps = {k for k, v in named.items() if v}
-    text_steps -= {k for k, v in named.items() if v is False}
+    # only [tuning] options keep the --polish start; the rest apply in command-line order (see _Settings)
+    options_given = any(v is not None for k, v in vars(args).items() if k not in TUNING_OPTIONS and k != "ops")
+    settings = _Settings.preset("none" if options_given else "polish")
+    for dest, value in args.ops or ():
+        settings.apply(dest, value)
+    preset = settings.name
+    tables, pad, wrap, border = settings.tables, settings.pad, settings.wrap, settings.border
+    text_steps = settings.text_steps if settings.steps_named or not args.undo else set()
     wrap_text = "wrap" in text_steps
     unwrap = text_steps == {"unwrap"}  # wrapping joins the lines anyway
-    auto_undo = tables if args.auto_undo is None else args.auto_undo
-
-    if args.pad_table_columns is not None:
-        pad = args.pad_table_columns
-    if args.rewrap_table_cells:
-        wrap = True
-    if args.wrap_table_cells is not None:
-        wrap = args.wrap_table_cells
-    border = BORDERS[args.border] if args.border is not None else border_default
+    auto_undo = tables if settings.auto_undo is None else settings.auto_undo
 
     global _KEEP_LINKS
     _KEEP_LINKS = not (preset == "polish" if args.wrap_links is None else args.wrap_links)
@@ -1691,7 +1697,8 @@ def main(argv=None) -> int:
 
     color = resolve_color(args.color)
     named_highlighter = args.highlighter is not None
-    want = args.highlight if args.highlight is not None else (
+    highlight = preset == "polish" and not args.undo
+    want = settings.highlight if settings.highlight is not None else (
         (highlight and not args.color_tables) or named_highlighter)
     highlighter = _highlighter_cmd(args.highlighter or "auto") if want and color else None
     if want and color and highlighter is None and (args.highlight or named_highlighter):
@@ -1701,16 +1708,14 @@ def main(argv=None) -> int:
     own_color = color and bool(args.color_tables) and highlighter is None
     if args.color_tables and highlighter:
         print("polish-markdown: --color-tables is ignored while highlighting", file=sys.stderr)
-    if preset == "polish":
-        style_defaults = TableStyle(alignment_marks=True)
-    elif preset == "pad":
-        style_defaults = TableStyle()
-    else:
-        style_defaults = TableStyle(header=(None, None, None, "single"), equals_rows=False, auto_bold_cols=False,
-                                    auto_align_numbers=False)
-    style = _table_style(args, style_defaults)
-    # tables being read back were most likely drawn with the defaults, so unset options take those
-    read_style = _table_style(args, TableStyle())
+    style_defaults = TableStyle() if preset != "none" else TableStyle(header=(None, None, None, "single"),
+                                                                       auto_bold_cols=False)
+    table_settings = {"equals_rows": settings.equals_rows, "auto_align_numbers": settings.auto_align_numbers,
+                      "alignment_marks": settings.alignment_marks}
+    style = _table_style(args, style_defaults, table_settings)
+    # tables being read back were most likely drawn with the defaults, so options not given take those
+    named = {_SETTING_DESTS[dest] for dest, _ in args.ops or () if dest in _SETTING_DESTS}
+    read_style = _table_style(args, TableStyle(), {k: v for k, v in table_settings.items() if k in named})
     if args.undo:
         result = process_undo(text, target, wrap_text, unwrap, read_style)
     else:
@@ -1740,9 +1745,9 @@ defaults:
     --pad-table-columns --rewrap-table-cells --wrap-links --border line
     --double-equals-rows --auto-double-bold-cols --auto-align-numbers --add-alignment-marks
     --rewrap-text --highlight (when a highlighter is installed and color is on)
-  Any option drops all of these, so only what you name applies; add --polish or --pad to start from a preset.
-  Exceptions, which keep the defaults: -C, --color, --color-tables, --wrap-links, --debug, -s, --beam-width,
-  --min-col-width, the border shortcuts, --border-style-*, --double-right-cols, --auto-double-bold-cols
+  Options are read left to right, and a later one overwrites an earlier one. A preset (--polish, --pad, or
+  --no-polish, also called --reset) sets every option not marked [tuning]; [tuning] options only fine-tune.
+  Give any option not marked [tuning] and you start from --no-polish instead, so only what you name applies.
 """
 
 EXAMPLES_HELP = """\
@@ -1771,22 +1776,72 @@ BORDERS = {"gfm": "gfm", "normal": "gfm", "markdown": "gfm", "line": "line", "as
            "keep": "keep"}
 
 
-def _table_style(args, defaults: TableStyle) -> TableStyle:
-    """TableStyle from the styling options, taking `defaults` for those not given."""
+def _table_style(args, defaults: TableStyle, settings: dict) -> TableStyle:
+    """TableStyle from the border styling options and `settings`, taking `defaults` for the rest."""
     def pick(value, default):
         return default if value is None else value
     regions = {name: getattr(defaults, name) for name in _REGIONS}
     for field, value in args.style_ops or ():
         regions[field] = value
-    return TableStyle(**regions,
-                      equals_rows=pick(args.double_equals_rows, defaults.equals_rows),
-                      right_cols=pick(args.double_right_cols, defaults.right_cols),
-                      auto_align_numbers=pick(args.auto_align_numbers, defaults.auto_align_numbers),
-                      alignment_marks=pick(args.add_alignment_marks, defaults.alignment_marks))
+    fields = {"equals_rows": defaults.equals_rows, "auto_align_numbers": defaults.auto_align_numbers,
+              "alignment_marks": defaults.alignment_marks, **settings}
+    return TableStyle(**regions, **fields, right_cols=pick(args.double_right_cols, defaults.right_cols))
 
 
 # auto_bold_cols is here so that --auto-double-bold-cols and --simple-borders apply in command-line order
 _REGIONS = ("header", "outer", "inner", "cell_corners", "table_corners", "auto_bold_cols")
+
+
+@dataclass
+class _Settings:
+    """The formatting settings: a preset sets them all, then each later option changes its own."""
+    name: str = "none"
+    tables: bool = False  # format tables at all
+    pad: bool = False
+    wrap: bool = False
+    border: str = "gfm"
+    text_steps: set = None
+    steps_named: bool = False  # a text option was given since the preset, so the next one adds to it
+    auto_undo: bool = None  # None: on when tables are formatted
+    highlight: bool = None  # None: the preset's default
+    equals_rows: bool = False
+    auto_align_numbers: bool = False
+    alignment_marks: bool = False
+
+    @classmethod
+    def preset(cls, name: str) -> "_Settings":
+        return cls(name=name, **{"text_steps": set(), **_PRESETS[name]})
+
+    def apply(self, dest: str, value) -> None:
+        if dest == "preset":
+            self.__dict__.update(vars(self.preset(value)))
+        elif dest in ("pad_table_columns", "wrap_table_cells", "rewrap_table_cells", "border"):
+            self.tables = True
+            if dest == "pad_table_columns":
+                self.pad = value
+            elif dest == "border":
+                self.border = BORDERS[value]
+            else:
+                self.wrap = value
+        elif dest in ("unwrap_text", "wrap_text", "rewrap_text"):
+            steps = {"unwrap_text": {"unwrap"}, "wrap_text": {"wrap"}, "rewrap_text": {"unwrap", "wrap"}}[dest]
+            if not value:
+                self.text_steps = self.text_steps - steps
+            else:
+                self.text_steps = (self.text_steps if self.steps_named else set()) | steps
+            self.steps_named = True
+        else:
+            setattr(self, _SETTING_DESTS.get(dest, dest), value)
+
+
+_PRESETS = {
+    "none": {},
+    "pad": {"tables": True, "pad": True, "equals_rows": True, "auto_align_numbers": True},
+    "polish": {"tables": True, "pad": True, "wrap": True, "border": "line", "text_steps": {"unwrap", "wrap"},
+               "equals_rows": True, "auto_align_numbers": True, "alignment_marks": True},
+}
+_SETTING_DESTS = {"double_equals_rows": "equals_rows", "auto_align_numbers": "auto_align_numbers",
+                  "add_alignment_marks": "alignment_marks"}
 
 
 def _line_ending(text: str) -> str:
