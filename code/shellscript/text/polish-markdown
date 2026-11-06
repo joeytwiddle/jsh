@@ -692,13 +692,7 @@ class TableStyle:
     alignment_marks: bool = False
 
 
-# Junctions in reading order (top-left .. bottom-right), keyed by (horizontal double, vertical double).
-_LINE_JUNCTIONS = {
-    (False, False): "\u250c\u252c\u2510\u251c\u253c\u2524\u2514\u2534\u2518",
-    (True, False): "\u2552\u2564\u2555\u255e\u256a\u2561\u2558\u2567\u255b",
-    (False, True): "\u2553\u2565\u2556\u255f\u256b\u2562\u2559\u2568\u255c",
-    (True, True): "\u2554\u2566\u2557\u2560\u256c\u2563\u255a\u2569\u255d",
-}
+_WEIGHTS = {"none": 0, "single": 1, "thick": 2, "double": 3}
 _ROUNDED = {0: "\u256d", 2: "\u256e", 6: "\u2570", 8: "\u256f"}
 
 
@@ -709,7 +703,49 @@ def _box_junction(border: str, row: int, col: int, h2: bool, v2: bool, rounded: 
     k = row * 3 + col
     if rounded and not h2 and not v2 and k in _ROUNDED:
         return _ROUNDED[k]
-    return _LINE_JUNCTIONS[(h2, v2)][k]
+    h, v = 3 if h2 else 1, 3 if v2 else 1
+    return _junction(v if row else 0, v if row < 2 else 0, h if col else 0, h if col < 2 else 0)
+
+
+def _junction(up: int, down: int, left: int, right: int) -> str:
+    """The box-drawing char joining lines of these weights (see _WEIGHTS). Unicode has none where thick meets double,
+    or where a vertical turns between single and double, so those take the upper vertical's weight for the lower,
+    then thick becomes single, then double does."""
+    key = (up, down, left, right)
+    if key not in _JUNCTIONS and up and down and up != down:
+        key = (up, up, left, right)
+    for old in (2, 3):
+        if key in _JUNCTIONS:
+            break
+        key = tuple(1 if w == old else w for w in key)
+    return _JUNCTIONS.get(key, " ")
+
+
+def _box_chars() -> dict:
+    """(up, down, left, right) weights -> char, parsed from the Unicode names of U+2500..U+257F."""
+    weights = {"LIGHT": 1, "SINGLE": 1, "HEAVY": 2, "DOUBLE": 3}
+    sides = {"UP": (0,), "DOWN": (1,), "LEFT": (2,), "RIGHT": (3,), "VERTICAL": (0, 1), "HORIZONTAL": (2, 3)}
+    table = {}
+    for code in range(0x2500, 0x2580):
+        words = unicodedata.name(chr(code)).removeprefix("BOX DRAWINGS ")
+        if any(w in words for w in ("DASH", "ARC", "DIAGONAL")):
+            continue
+        key = [0] * 4
+        parts = [p.split() for p in words.split(" AND ")]
+        found = [next((weights[w] for w in p if w in weights), None) for p in parts]
+        for p, weight in zip(parts, found):
+            weight = weight or next(w for w in found if w)  # "LIGHT DOWN AND RIGHT": both sides light
+            for w in p:
+                for side in sides.get(w, ()):
+                    key[side] = weight
+        table.setdefault(tuple(key), chr(code))
+    return table
+
+
+_JUNCTIONS = _box_chars()
+# Junctions in reading order (top-left .. bottom-right), keyed by (horizontal double, vertical double)
+_LINE_JUNCTIONS = {(h2, v2): "".join(_box_junction("line", r, c, h2, v2, False) for r in range(3) for c in range(3))
+                   for h2 in (False, True) for v2 in (False, True)}
 
 
 def _box_h(border: str, h2: bool) -> str:
