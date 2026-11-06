@@ -19,17 +19,19 @@ Presets (the last one given wins; any other option drops the defaults, so only w
     --no-polish         change nothing (tables are still recognised, so text options skip them);
                         then enable options one by one
 
-Tables:
+Tables, layout:
     --pad-table-columns   --wrap-table-cells   --rewrap-table-cells (--auto-undo, then wrap)   --wrap-links (--polish)
-    -b, --border {gfm,line,ascii,none,keep}   (normal and markdown mean gfm; keep: each table's own style)
     -s, --strategy {naive,weighted,nuanced,smart}   --beam-width N   --min-col-width N
     --auto-undo         convert box tables back to Markdown before re-polishing them
-
-Table styling (box borders):
-    --double-header-top   --double-header-bottom (preset)   --double-header-columns
     --double-equals-rows (preset)   a `|===|===|` row draws a double line
-    --double-outer-border   --rounded-corners   --double-right-cols LIST (e.g. 1,3-4)
-    --auto-double-bold-cols (preset)   --auto-align-numbers (preset)   --add-alignment-marks (--polish)
+
+Tables, alignment:
+    --auto-align-numbers (preset)   --add-alignment-marks (--polish)
+
+Borders (box tables):
+    -b, --border {gfm,line,ascii,none,keep}   (normal and markdown mean gfm; keep: each table's own style)
+    --double-header-top   --double-header-bottom (preset)   --double-header-columns
+    --double-outer-border   --rounded-corners   --double-right-cols LIST (e.g. 1,3-4)   --auto-double-bold-cols (preset)
     --omit-header-border   --omit-row-borders   --omit-inner-column-borders   --omit-outer-column-borders
 
 Text:
@@ -1426,72 +1428,75 @@ def main(argv=None) -> int:
                          help="padding on, wrapping off, gfm borders; "
                               "produces legal markdown")
 
-    table_opts = parser.add_argument_group("tables (override the preset)")
-    table_opts.add_argument("--pad-table-columns", action=argparse.BooleanOptionalAction,
-                            default=None,
-                            help="force column padding on or off")
-    table_opts.add_argument("--wrap-table-cells", action=argparse.BooleanOptionalAction,
-                            default=None,
-                            help="force cell word-wrapping on or off (off = saturated widths)")
-    table_opts.add_argument("--rewrap-table-cells", action="store_true", default=None,
-                            help="--auto-undo then --wrap-table-cells: rejoin the lines of already-polished "
-                                 "cells, then wrap them again (what --polish does)")
-    table_opts.add_argument("-b", "--border", type=str.lower, choices=list(BORDERS), default=None,
-                            metavar="{gfm,line,ascii,none,keep}",
-                            help="border style: gfm (pipe table; also called normal or markdown), line "
-                                 "(box-drawing), ascii (+,-,|), none (no lines: aligned columns only, so not "
-                                 "Markdown), or keep (each table as it came: box tables keep their line or ascii "
-                                 "style, others gfm). Default from preset (line for --polish, gfm for --pad and "
-                                 "no preset)")
-    table_opts.add_argument("-s", "--strategy", choices=sorted(STRATEGIES), default="smart",
-                            help="column-balancing strategy (default: smart)")
-    table_opts.add_argument("--beam-width", type=int, default=64,
-                            help="beam width for the smart search (default: 64)")
-    table_opts.add_argument("--min-col-width", type=int, default=2,
-                            help="minimum column width (default: 2)")
-    table_opts.add_argument("--wrap-links", action=argparse.BooleanOptionalAction, default=None,
-                            help="let cell wrapping break inside [text](url) links (default: on for --polish). "
-                                 "With --no-wrap-links, a link wider than its column overflows it")
-    table_opts.add_argument("--auto-undo", action=argparse.BooleanOptionalAction,
-                            default=None,
-                            help="before polishing, auto-convert any box-drawing "
-                                 "tables in the input back to plain markdown so they "
-                                 "can be re-formatted (default: on, unless tables are "
-                                 "left alone). Use --no-auto-undo to leave box tables untouched.")
-    styling = parser.add_argument_group("table styling (box borders)")
-    styling.add_argument("--double-header-top", action=argparse.BooleanOptionalAction, default=None,
+    layout = parser.add_argument_group("tables: layout (override the preset)")
+    layout.add_argument("--pad-table-columns", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="force column padding on or off")
+    layout.add_argument("--wrap-table-cells", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="force cell word-wrapping on or off (off = saturated widths)")
+    layout.add_argument("--rewrap-table-cells", action="store_true", default=None,
+                        help="--auto-undo then --wrap-table-cells: rejoin the lines of already-polished "
+                             "cells, then wrap them again (what --polish does)")
+    layout.add_argument("--wrap-links", action=argparse.BooleanOptionalAction, default=None,
+                        help="let cell wrapping break inside [text](url) links (default: on for --polish). "
+                             "With --no-wrap-links, a link wider than its column overflows it")
+    layout.add_argument("-s", "--strategy", choices=sorted(STRATEGIES), default="smart",
+                        help="column-balancing strategy (default: smart)")
+    layout.add_argument("--beam-width", type=int, default=64,
+                        help="beam width for the smart search (default: 64)")
+    layout.add_argument("--min-col-width", type=int, default=2,
+                        help="minimum column width (default: 2)")
+    layout.add_argument("--auto-undo", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="before polishing, auto-convert any box-drawing "
+                             "tables in the input back to plain markdown so they "
+                             "can be re-formatted (default: on, unless tables are "
+                             "left alone). Use --no-auto-undo to leave box tables untouched.")
+    layout.add_argument("--double-equals-rows", action=argparse.BooleanOptionalAction, default=None,
+                        help="treat a row of `===` cells as a double line between its neighbours, and a `===` "
+                             "delimiter row as a double line below the header (on in presets)")
+
+    alignment = parser.add_argument_group("tables: alignment")
+    alignment.add_argument("--auto-align-numbers", action=argparse.BooleanOptionalAction, default=None,
+                           help="right-align columns whose delimiter has no colons when at least 75%% of their "
+                                "body cells are numbers (on in presets)")
+    alignment.add_argument("--add-alignment-marks", action=argparse.BooleanOptionalAction, default=None,
+                           help="write each column's alignment into the delimiter row of pipe tables, as `:---` or, "
+                                "for a number column, `---:` (default: on for --polish)")
+
+    borders = parser.add_argument_group("borders (box tables)")
+    borders.add_argument("-b", "--border", type=str.lower, choices=list(BORDERS), default=None,
+                         metavar="{gfm,line,ascii,none,keep}",
+                         help="border style: gfm (pipe table; also called normal or markdown), line "
+                              "(box-drawing), ascii (+,-,|), none (no lines: aligned columns only, so not "
+                              "Markdown), or keep (each table as it came: box tables keep their line or ascii "
+                              "style, others gfm). Default from preset (line for --polish, gfm for --pad and "
+                              "no preset)")
+    borders.add_argument("--double-header-top", action=argparse.BooleanOptionalAction, default=None,
                          help="double line above the header row (default: off)")
-    styling.add_argument("--double-header-bottom", action=argparse.BooleanOptionalAction, default=None,
+    borders.add_argument("--double-header-bottom", action=argparse.BooleanOptionalAction, default=None,
                          help="double line below the header row (on in presets)")
-    styling.add_argument("--double-header-columns", action=argparse.BooleanOptionalAction, default=None,
+    borders.add_argument("--double-header-columns", action=argparse.BooleanOptionalAction, default=None,
                          help="double vertical lines on the header row: its borders and column separators (default: off)")
-    styling.add_argument("--double-equals-rows", action=argparse.BooleanOptionalAction, default=None,
-                         help="treat a row of `===` cells as a double line between its neighbours, and a `===` "
-                              "delimiter row as a double line below the header (on in presets)")
-    styling.add_argument("--double-outer-border", action=argparse.BooleanOptionalAction, default=None,
+    borders.add_argument("--double-outer-border", action=argparse.BooleanOptionalAction, default=None,
                          help="double outside border (default: off)")
-    styling.add_argument("--rounded-corners", action=argparse.BooleanOptionalAction, default=None,
+    borders.add_argument("--rounded-corners", action=argparse.BooleanOptionalAction, default=None,
                          help="round the four outer corners; only where both lines meeting there are single "
                               "(default: off)")
-    styling.add_argument("--double-right-cols", type=_parse_col_list, default=None, metavar="LIST",
+    borders.add_argument("--double-right-cols", type=_parse_col_list, default=None, metavar="LIST",
                          help="columns with a double line on their right, e.g. 1,3-4 (1-based; default: none)")
-    styling.add_argument("--auto-align-numbers", action=argparse.BooleanOptionalAction, default=None,
-                         help="right-align columns whose delimiter has no colons when at least 75%% of their "
-                              "body cells are numbers (on in presets)")
-    styling.add_argument("--add-alignment-marks", action=argparse.BooleanOptionalAction, default=None,
-                         help="write each column's alignment into the delimiter row of pipe tables, as `:---` or, "
-                              "for a number column, `---:` (default: on for --polish)")
-    styling.add_argument("--auto-double-bold-cols", action=argparse.BooleanOptionalAction, default=None,
+    borders.add_argument("--auto-double-bold-cols", action=argparse.BooleanOptionalAction, default=None,
                          help="also give a double right line to columns whose body cells are all **bold** or "
                               "empty, with at least one bold (on in presets)")
     omit_caveat = ". For display only: --undo and auto-undo can't read the table back"
-    styling.add_argument("--omit-header-border", action="store_true", default=None,
+    borders.add_argument("--omit-header-border", action="store_true", default=None,
                          help="leave out the line below the header" + omit_caveat)
-    styling.add_argument("--omit-row-borders", action="store_true", default=None,
+    borders.add_argument("--omit-row-borders", action="store_true", default=None,
                          help="leave out the lines between body rows, except those from `===` rows" + omit_caveat)
-    styling.add_argument("--omit-inner-column-borders", action="store_true", default=None,
+    borders.add_argument("--omit-inner-column-borders", action="store_true", default=None,
                          help="leave out the vertical lines between columns" + omit_caveat)
-    styling.add_argument("--omit-outer-column-borders", action="store_true", default=None,
+    borders.add_argument("--omit-outer-column-borders", action="store_true", default=None,
                          help="leave out the left and right edges" + omit_caveat)
 
     text_opts = parser.add_argument_group("text (override the preset)")
