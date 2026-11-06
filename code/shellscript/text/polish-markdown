@@ -19,6 +19,9 @@ Presets (the last one given wins; any other option drops the defaults, so only w
     --no-polish         change nothing (tables are still recognised, so text options skip them);
                         then enable options one by one
 
+Border shortcuts (each only sets --border-style-* options):
+    --minimalist-borders   --minimalist-flat-borders   --simple-borders   --rounded-corners   --no-rounded-corners
+
 Tables, layout:
     --pad-table-columns   --wrap-table-cells   --rewrap-table-cells (--auto-undo, then wrap)   --wrap-links (--polish)
     -s, --strategy {naive,weighted,nuanced,smart}   --beam-width N   --min-col-width N
@@ -30,9 +33,10 @@ Tables, alignment:
 
 Borders (box tables):
     -b, --border {gfm,line,ascii,none,keep}   (normal and markdown mean gfm; keep: each table's own style)
-    --double-header-top   --double-header-bottom (preset)   --double-header-columns
-    --double-outer-border   --rounded-corners   --double-right-cols LIST (e.g. 1,3-4)   --auto-double-bold-cols (preset)
-    --omit-header-border   --omit-row-borders   --omit-inner-column-borders   --omit-outer-column-borders
+    --border-style-header H[,V[,ABOVE[,BELOW]]]   --border-style-outer H[,V]   --border-style-inner H[,V]
+                        lines: none, single, double or thick; a missing field copies the one before
+    --border-style-cell-corners {join,gap}   --border-style-table-corners {join,gap,rounded}
+    --double-right-cols LIST (e.g. 1,3-4)   --auto-double-bold-cols (preset)
 
 Text:
     --unwrap-text   --wrap-text (joins first)   --rewrap-text (both, in that order)
@@ -1460,6 +1464,13 @@ class _StyleOp(argparse.Action):
         namespace.style_ops = ops
 
 
+class _StyleBoolOp(argparse.BooleanOptionalAction):
+    """--auto-double-bold-cols, recorded in args.style_ops so it applies in order with the shortcuts."""
+    def __call__(self, parser, namespace, values, option_string=None):
+        on = not option_string.startswith("--no-")
+        namespace.style_ops = list(getattr(namespace, "style_ops", None) or []) + [("auto_bold_cols", on)]
+
+
 def _line_styles(count: int):
     """argparse type: up to `count` comma-separated line styles, each missing one copying the one before."""
     def parse(spec: str) -> tuple:
@@ -1513,6 +1524,24 @@ def main(argv=None) -> int:
                          help="padding on, wrapping off, gfm borders; "
                               "produces legal markdown")
 
+    shortcuts = parser.add_argument_group(
+        "border shortcuts (each only sets --border-style-* options; options apply in order, later ones override)")
+    shortcuts.add_argument("--minimalist-borders", action=_StyleOp, nargs=0, ops=[
+        ("header", ("none", "none", "none", "single")), ("outer", ("none", "none")), ("inner", ("none", "none")),
+        ("cell_corners", "gap")], help="only a line under the header, with gaps")
+    shortcuts.add_argument("--minimalist-flat-borders", action=_StyleOp, nargs=0, ops=[
+        ("header", ("thick", "none", "none", "thick")), ("outer", ("none", "none")), ("inner", ("single", "none")),
+        ("cell_corners", "gap")],
+        help="no verticals or frame; rules with gaps, thick under the header (like Codex CLI)")
+    shortcuts.add_argument("--simple-borders", action=_StyleOp, nargs=0, ops=[
+        ("header", ("single",) * 4), ("outer", ("single", "single")), ("inner", ("single", "single")),
+        ("cell_corners", "join"), ("table_corners", "join"), ("auto_bold_cols", False)],
+        help="plain single box lines everywhere (also --no-auto-double-bold-cols)")
+    shortcuts.add_argument("--rounded-corners", action=_StyleOp, nargs=0, ops=[("table_corners", "rounded")],
+                           help="round the four outer corners, where both lines there are single")
+    shortcuts.add_argument("--no-rounded-corners", action=_StyleOp, nargs=0, ops=[("table_corners", "join")],
+                           help="square outer corners (the default)")
+
     layout = parser.add_argument_group("tables: layout (override the preset)")
     layout.add_argument("--pad-table-columns", action=argparse.BooleanOptionalAction,
                         default=None,
@@ -1550,7 +1579,9 @@ def main(argv=None) -> int:
                            help="write each column's alignment into the delimiter row of pipe tables, as `:---` or, "
                                 "for a number column, `---:` (default: on for --polish)")
 
-    borders = parser.add_argument_group("borders (box tables)")
+    display_only = ("Styles without a frame or inner verticals, or with gaps, are for display only:\n"
+                    "--undo and auto-undo can't read them back.")
+    borders = parser.add_argument_group("borders (box tables)", display_only)
     borders.add_argument("-b", "--border", type=str.lower, choices=list(BORDERS), default=None,
                          metavar="{gfm,line,ascii,none,keep}",
                          help="border style: gfm (pipe table; also called normal or markdown), line "
@@ -1558,8 +1589,6 @@ def main(argv=None) -> int:
                               "Markdown), or keep (each table as it came: box tables keep their line or ascii "
                               "style, others gfm). Default from preset (line for --polish, gfm for --pad and "
                               "no preset)")
-    display_only = ("Styles without a frame or inner verticals, or with gaps, are for display only: --undo and "
-                    "auto-undo can't read them back")
     borders.add_argument("--border-style-header", action=_StyleOp, type=_line_styles(4),
                          metavar="H[,V[,ABOVE[,BELOW]]]",
                          help="the header's lines, its verticals, then the lines above and below it: each none, "
@@ -1568,37 +1597,17 @@ def main(argv=None) -> int:
     borders.add_argument("--border-style-outer", action=_StyleOp, type=_line_styles(2), metavar="H[,V]",
                          help="the top and bottom lines, then the left and right edges (default: single)")
     borders.add_argument("--border-style-inner", action=_StyleOp, type=_line_styles(2), metavar="H[,V]",
-                         help="the lines between body rows, then between columns (default: single). " + display_only)
+                         help="the lines between body rows, then between columns (default: single)")
     borders.add_argument("--border-style-cell-corners", action=_StyleOp, type=_choice("join", "gap"),
                          metavar="{join,gap}", help="where lines meet inside the table (default: join)")
     borders.add_argument("--border-style-table-corners", action=_StyleOp, type=_choice("join", "gap", "rounded"),
                          metavar="{join,gap,rounded}",
                          help="the four outer corners; rounded only where both lines are single (default: join)")
-    borders.add_argument("--double-header-top", action=argparse.BooleanOptionalAction, default=None,
-                         help="double line above the header row (default: off)")
-    borders.add_argument("--double-header-bottom", action=argparse.BooleanOptionalAction, default=None,
-                         help="double line below the header row (on in presets)")
-    borders.add_argument("--double-header-columns", action=argparse.BooleanOptionalAction, default=None,
-                         help="double vertical lines on the header row: its borders and column separators (default: off)")
-    borders.add_argument("--double-outer-border", action=argparse.BooleanOptionalAction, default=None,
-                         help="double outside border (default: off)")
-    borders.add_argument("--rounded-corners", action=argparse.BooleanOptionalAction, default=None,
-                         help="round the four outer corners; only where both lines meeting there are single "
-                              "(default: off)")
     borders.add_argument("--double-right-cols", type=_parse_col_list, default=None, metavar="LIST",
                          help="columns with a double line on their right, e.g. 1,3-4 (1-based; default: none)")
-    borders.add_argument("--auto-double-bold-cols", action=argparse.BooleanOptionalAction, default=None,
+    borders.add_argument("--auto-double-bold-cols", action=_StyleBoolOp, default=None,
                          help="also give a double right line to columns whose body cells are all **bold** or "
                               "empty, with at least one bold (on in presets)")
-    omit_caveat = ". For display only: --undo and auto-undo can't read the table back"
-    borders.add_argument("--omit-header-border", action="store_true", default=None,
-                         help="leave out the line below the header" + omit_caveat)
-    borders.add_argument("--omit-row-borders", action="store_true", default=None,
-                         help="leave out the lines between body rows, except those from `===` rows" + omit_caveat)
-    borders.add_argument("--omit-inner-column-borders", action="store_true", default=None,
-                         help="leave out the vertical lines between columns" + omit_caveat)
-    borders.add_argument("--omit-outer-column-borders", action="store_true", default=None,
-                         help="leave out the left and right edges" + omit_caveat)
 
     text_opts = parser.add_argument_group("text (override the preset)")
     text_opts.add_argument("--unwrap-text", action=argparse.BooleanOptionalAction, default=None,
@@ -1732,10 +1741,11 @@ DEFAULTS_HELP = """\
 defaults:
   With no options, it runs as --polish, which means:
     --pad-table-columns --rewrap-table-cells --wrap-links --border line
-    --double-header-bottom --double-equals-rows --auto-double-bold-cols --auto-align-numbers --add-alignment-marks
+    --double-equals-rows --auto-double-bold-cols --auto-align-numbers --add-alignment-marks
     --rewrap-text --highlight (when a highlighter is installed and color is on)
   Any option drops all of these, so only what you name applies; add --polish or --pad to start from a preset.
-  Exceptions, which keep the defaults: -C, --color, --color-tables, --wrap-links, --debug, -s, --beam-width, --min-col-width
+  Exceptions, which keep the defaults: -C, --color, --color-tables, --wrap-links, --debug, -s, --beam-width,
+  --min-col-width, the border shortcuts, --border-style-*, --double-right-cols, --auto-double-bold-cols
 """
 
 EXAMPLES_HELP = """\
@@ -1751,12 +1761,12 @@ examples:
                                                   become pipe tables, and wrapped lines rejoin
   polish-markdown --undo polished.md              turn box tables back into plain Markdown
   polish-markdown --no-polish notes.md            get the input back, byte for byte: a base to add options to
-  polish-markdown --polish --omit-row-borders --omit-outer-column-borders notes.md
-                                                  use more minimalist table borders
+  polish-markdown --minimalist-borders notes.md   use more minimalist table borders
 """
 
-# Options that only tune a value, so passing them keeps the defaults
-TUNING_OPTIONS = {"file", "columns", "color", "color_tables", "wrap_links", "debug", "strategy", "beam_width", "min_col_width"}
+# Options that only tune a value, so passing them keeps the defaults (style_ops: --border-style-* and the shortcuts)
+TUNING_OPTIONS = {"file", "columns", "color", "color_tables", "wrap_links", "debug", "strategy", "beam_width",
+                  "min_col_width", "style_ops", "double_right_cols", "auto_double_bold_cols"}
 
 HIGHLIGHTERS = ("bat", "pygmentize", "highlight")
 
@@ -1768,36 +1778,18 @@ def _table_style(args, defaults: TableStyle) -> TableStyle:
     """TableStyle from the styling options, taking `defaults` for those not given."""
     def pick(value, default):
         return default if value is None else value
-    head_h, head_v, above, below = defaults.header
-    outer, inner = list(defaults.outer), list(defaults.inner)
-    if args.double_header_top:
-        above = "double"
-    if args.double_header_bottom is not None:
-        below = "double" if args.double_header_bottom else "single"
-    if args.double_header_columns:
-        head_v = "double"
-    if args.double_outer_border is not None:
-        outer = ["double" if args.double_outer_border else "single"] * 2
-    if args.omit_header_border:
-        below = "none"
-    if args.omit_row_borders:
-        inner[0] = "none"
-    if args.omit_inner_column_borders:
-        inner[1] = "none"
-    if args.omit_outer_column_borders:
-        outer[1] = "none"
-    regions = {"header": (head_h, head_v, above, below), "outer": tuple(outer), "inner": tuple(inner),
-               "cell_corners": defaults.cell_corners,
-               "table_corners": "rounded" if pick(args.rounded_corners, defaults.table_corners == "rounded")
-               else defaults.table_corners}
-    for field, value in getattr(args, "style_ops", None) or ():
+    regions = {name: getattr(defaults, name) for name in _REGIONS}
+    for field, value in args.style_ops or ():
         regions[field] = value
     return TableStyle(**regions,
                       equals_rows=pick(args.double_equals_rows, defaults.equals_rows),
                       right_cols=pick(args.double_right_cols, defaults.right_cols),
-                      auto_bold_cols=pick(args.auto_double_bold_cols, defaults.auto_bold_cols),
                       auto_align_numbers=pick(args.auto_align_numbers, defaults.auto_align_numbers),
                       alignment_marks=pick(args.add_alignment_marks, defaults.alignment_marks))
+
+
+# auto_bold_cols is here so that --auto-double-bold-cols and --simple-borders apply in command-line order
+_REGIONS = ("header", "outer", "inner", "cell_corners", "table_corners", "auto_bold_cols")
 
 
 def _line_ending(text: str) -> str:
