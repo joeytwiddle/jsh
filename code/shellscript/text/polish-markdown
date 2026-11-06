@@ -30,6 +30,7 @@ Table styling (box borders):
     --double-equals-rows (preset)   a `|===|===|` row draws a double line
     --double-outer-border   --rounded-corners   --double-right-cols LIST (e.g. 1,3-4)
     --auto-double-bold-cols (preset)   --auto-align-numbers (preset)
+    --omit-header-border   --omit-row-borders   --omit-inner-column-borders   --omit-outer-column-borders
 
 Text:
     --unwrap-text   --wrap-text (joins first)   --rewrap-text (both, in that order)
@@ -682,6 +683,10 @@ class TableStyle:
     right_cols: frozenset = frozenset()
     auto_bold_cols: bool = True
     auto_align_numbers: bool = True
+    omit_header_border: bool = False
+    omit_row_borders: bool = False
+    omit_inner_columns: bool = False
+    omit_outer_columns: bool = False
 
 
 # Junctions in reading order (top-left .. bottom-right), keyed by (horizontal double, vertical double).
@@ -754,18 +759,26 @@ def render_gfm(cells, widths, aligns, padding, color, wrap_cells=True, eq_after=
     return out
 
 
-def render_box(cells, widths, aligns, padding, border, color, h2, v2, v2_header, rounded):
+def render_box(cells, widths, aligns, padding, border, color, h2, v2, v2_header, rounded,
+               skip_lines=frozenset(), inner=True, outer=True):
     """h2[i]: horizontal line i is double (0 = top, i = below data row i-1); v2[k]: vertical k is double (0 = left
-    edge), and v2_header the same for the header row and the lines above and below it."""
+    edge), and v2_header the same for the header row and the lines above and below it. skip_lines: horizontal lines
+    to leave out; inner/outer: draw the column separators and the left and right edges. An omitted separator
+    becomes a space without padding, so the cells stay apart."""
     n = len(cells)
     rows = len(cells[0])
     out: list[str] = []
     pad = " " if padding else ""
     seg = [widths[j] + 2 * len(pad) for j in range(n)]
     bold = (lambda s: _ansi(s, "1")) if color else (lambda s: s)
-    dim = (lambda s: _ansi(s, "2")) if color else (lambda s: s)
+    dim = (lambda s: _ansi(s, "2") if s else s) if color else (lambda s: s)
+    gap = "" if pad else " "
+
+    def shown(chars: list, inner_char: str) -> list:
+        return [("" if not outer else c) if k in (0, n) else (c if inner else inner_char) for k, c in enumerate(chars)]
+
     def content_row(wrapped: list[list[str]], style=lambda s: s, vv=v2):
-        verts = [_box_v(border, v) for v in vv]
+        verts = shown([_box_v(border, v) for v in vv], gap)
         h = max((len(w) for w in wrapped), default=1)
         for k in range(h):
             segs = [wrapped[j][k] if k < len(wrapped[j]) else "" for j in range(n)]
@@ -774,8 +787,10 @@ def render_box(cells, widths, aligns, padding, border, color, h2, v2, v2_header,
 
     def border_line(i, row, vv=v2):
         h = _box_h(border, h2[i])
-        joins = [_box_junction(border, row, 0 if k == 0 else 2 if k == n else 1, h2[i], vv[k], rounded)
-                 for k in range(n + 1)]
+        if i in skip_lines:
+            return
+        joins = shown([_box_junction(border, row, 0 if k == 0 else 2 if k == n else 1, h2[i], vv[k], rounded)
+                       for k in range(n + 1)], gap and h)
         out.append(dim(joins[0] + "".join(h * seg[j] + joins[j + 1] for j in range(n))))
 
     header_wrapped = [_wrap_cell(cells[j][0], widths[j]) for j in range(n)]
@@ -865,7 +880,10 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
     if not wrap_cells:
         widths = list(sats)
     else:
-        overhead = (n + 1) + 2 * n * padding
+        verticals = n + 1
+        if border not in ("none", "normal"):  # omitted verticals give their width to the cells
+            verticals -= 2 * style.omit_outer_columns + (n - 1) * (style.omit_inner_columns and padding)
+        overhead = verticals + 2 * n * padding
         budget = target - overhead
         if budget < sum(mins):
             mins = [max(1, f) for f in floors]
@@ -902,7 +920,11 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
     v2 = [style.outer] + [j in right for j in range(n)]
     v2[-1] = v2[-1] or style.outer
     v2_header = [v or style.header_columns for v in v2]
-    return render_box(cells, widths, aligns, padding, border, color, h2, v2, v2_header, style.rounded)
+    skip = {1} if style.omit_header_border else set()
+    if style.omit_row_borders:
+        skip |= {i for i in range(2, row_count) if i - 1 not in eq_after}
+    return render_box(cells, widths, aligns, padding, border, color, h2, v2, v2_header, style.rounded,
+                      skip, not style.omit_inner_columns, not style.omit_outer_columns)
 
 
 _NUMBER_RE = re.compile(
@@ -1445,6 +1467,15 @@ def main(argv=None) -> int:
     styling.add_argument("--auto-double-bold-cols", action=argparse.BooleanOptionalAction, default=None,
                          help="also give a double right line to columns whose body cells are all **bold** or "
                               "empty, with at least one bold (on in presets)")
+    omit_caveat = ". For display only: --undo and auto-undo can't read the table back"
+    styling.add_argument("--omit-header-border", action="store_true", default=None,
+                         help="leave out the line below the header" + omit_caveat)
+    styling.add_argument("--omit-row-borders", action="store_true", default=None,
+                         help="leave out the lines between body rows, except those from `===` rows" + omit_caveat)
+    styling.add_argument("--omit-inner-column-borders", action="store_true", default=None,
+                         help="leave out the vertical lines between columns" + omit_caveat)
+    styling.add_argument("--omit-outer-column-borders", action="store_true", default=None,
+                         help="leave out the left and right edges" + omit_caveat)
 
     text_opts = parser.add_argument_group("text (override the preset)")
     text_opts.add_argument("--unwrap-text", action=argparse.BooleanOptionalAction, default=None,
@@ -1576,6 +1607,8 @@ examples:
   polish-markdown --pad notes.md > tidy.md        the same Markdown back, with table columns padded to line up
   polish-markdown --rewrap-text -C 100 notes.md   rewrap prose to 100 columns, leaving tables alone
   polish-markdown --undo polished.md              turn box tables back into plain Markdown
+  polish-markdown --polish --omit-row-borders --omit-outer-column-borders notes.md
+                                                  use more minimalist table borders
 """
 
 # Options that only tune a value, so passing them keeps the defaults
@@ -1596,7 +1629,11 @@ def _table_style(args, defaults: TableStyle) -> TableStyle:
                       pick(args.rounded_corners, defaults.rounded),
                       pick(args.double_right_cols, defaults.right_cols),
                       pick(args.auto_double_bold_cols, defaults.auto_bold_cols),
-                      pick(args.auto_align_numbers, defaults.auto_align_numbers))
+                      pick(args.auto_align_numbers, defaults.auto_align_numbers),
+                      pick(args.omit_header_border, defaults.omit_header_border),
+                      pick(args.omit_row_borders, defaults.omit_row_borders),
+                      pick(args.omit_inner_column_borders, defaults.omit_inner_columns),
+                      pick(args.omit_outer_column_borders, defaults.omit_outer_columns))
 
 
 def _highlighter_cmd(choice: str):
