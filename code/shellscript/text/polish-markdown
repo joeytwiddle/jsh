@@ -821,12 +821,12 @@ def render_box(cells, widths, aligns, padding, border, color, h_style, v_style, 
             corner = k in (0, n) and i in (0, rows)
             how = table_corners if corner else cell_corners
             if not shown[k]:
-                if k not in (0, n):
-                    if how == "gap" and pad:  # no junction to leave out, so take the line's last char instead
-                        runs[k - 1] = runs[k - 1][:-1] + " "
-                    joins.append(" " if how == "gap" else gap and h)
-                else:
+                if k in (0, n) or pad:
                     joins.append("")
+                    if how == "gap" and k not in (0, n):  # no junction to leave out, so the line ends early
+                        runs[k - 1] = runs[k - 1][:-1] + " "
+                else:
+                    joins.append(" " if how == "gap" else h)
                 continue
             up = above[k] if i else "none"
             down = below[k] if i < rows else "none"
@@ -1447,6 +1447,40 @@ def _parse_col_list(spec: str) -> frozenset:
     return frozenset(cols)
 
 
+class _StyleOp(argparse.Action):
+    """Appends (field, value) to args.style_ops, so the styling options apply in command-line order."""
+    def __init__(self, option_strings, dest, ops=None, **kwargs):
+        self.ops = ops
+        super().__init__(option_strings, "style_ops", **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        field = option_string.removeprefix("--border-style-").replace("-", "_")
+        ops = list(getattr(namespace, "style_ops", None) or [])
+        ops += self.ops or [(field, values)]
+        namespace.style_ops = ops
+
+
+def _line_styles(count: int):
+    """argparse type: up to `count` comma-separated line styles, each missing one copying the one before."""
+    def parse(spec: str) -> tuple:
+        values = [v.strip().lower() for v in spec.split(",")]
+        bad = [v for v in values if v not in _WEIGHTS]
+        if bad or len(values) > count:
+            raise argparse.ArgumentTypeError(f"{spec!r}: use up to {count} of none, single, double or thick, "
+                                             "separated by commas")
+        return tuple(values + values[-1:] * (count - len(values)))
+    return parse
+
+
+def _choice(*names):
+    """argparse type: one of `names`, in any case."""
+    def parse(value: str) -> str:
+        if value.lower() not in names:
+            raise argparse.ArgumentTypeError(f"{value!r}: use one of {', '.join(names)}")
+        return value.lower()
+    return parse
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="polish-markdown",
@@ -1524,6 +1558,22 @@ def main(argv=None) -> int:
                               "Markdown), or keep (each table as it came: box tables keep their line or ascii "
                               "style, others gfm). Default from preset (line for --polish, gfm for --pad and "
                               "no preset)")
+    display_only = ("Styles without a frame or inner verticals, or with gaps, are for display only: --undo and "
+                    "auto-undo can't read them back")
+    borders.add_argument("--border-style-header", action=_StyleOp, type=_line_styles(4),
+                         metavar="H[,V[,ABOVE[,BELOW]]]",
+                         help="the header's lines, its verticals, then the lines above and below it: each none, "
+                              "single, double or thick; a missing field copies the one before (default: "
+                              "single,single,single,double; ABOVE unset uses the outer style)")
+    borders.add_argument("--border-style-outer", action=_StyleOp, type=_line_styles(2), metavar="H[,V]",
+                         help="the top and bottom lines, then the left and right edges (default: single)")
+    borders.add_argument("--border-style-inner", action=_StyleOp, type=_line_styles(2), metavar="H[,V]",
+                         help="the lines between body rows, then between columns (default: single). " + display_only)
+    borders.add_argument("--border-style-cell-corners", action=_StyleOp, type=_choice("join", "gap"),
+                         metavar="{join,gap}", help="where lines meet inside the table (default: join)")
+    borders.add_argument("--border-style-table-corners", action=_StyleOp, type=_choice("join", "gap", "rounded"),
+                         metavar="{join,gap,rounded}",
+                         help="the four outer corners; rounded only where both lines are single (default: join)")
     borders.add_argument("--double-header-top", action=argparse.BooleanOptionalAction, default=None,
                          help="double line above the header row (default: off)")
     borders.add_argument("--double-header-bottom", action=argparse.BooleanOptionalAction, default=None,
@@ -1736,10 +1786,13 @@ def _table_style(args, defaults: TableStyle) -> TableStyle:
         inner[1] = "none"
     if args.omit_outer_column_borders:
         outer[1] = "none"
-    return TableStyle(header=(head_h, head_v, above, below), outer=tuple(outer), inner=tuple(inner),
-                      cell_corners=defaults.cell_corners,
-                      table_corners="rounded" if pick(args.rounded_corners, defaults.table_corners == "rounded")
-                      else defaults.table_corners,
+    regions = {"header": (head_h, head_v, above, below), "outer": tuple(outer), "inner": tuple(inner),
+               "cell_corners": defaults.cell_corners,
+               "table_corners": "rounded" if pick(args.rounded_corners, defaults.table_corners == "rounded")
+               else defaults.table_corners}
+    for field, value in getattr(args, "style_ops", None) or ():
+        regions[field] = value
+    return TableStyle(**regions,
                       equals_rows=pick(args.double_equals_rows, defaults.equals_rows),
                       right_cols=pick(args.double_right_cols, defaults.right_cols),
                       auto_bold_cols=pick(args.auto_double_bold_cols, defaults.auto_bold_cols),
