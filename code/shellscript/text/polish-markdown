@@ -1488,8 +1488,8 @@ def main(argv=None) -> int:
     if want and color and highlighter is None and (args.highlight or named_highlighter):
         print(f"polish-markdown: no highlighter found ({args.highlighter}); printing without highlighting",
               file=sys.stderr)
-    # only bat copes with our own ANSI codes in its input
-    own_color = color and (highlighter is None or _is_bat(highlighter[0]))
+    # highlighters mis-parse our ANSI codes (e.g. bat reads `ESC[0m #1](url)` as a link and splits the code)
+    own_color = color and highlighter is None
     style = _table_style(args, TableStyle() if preset else TableStyle(False, False, False, False, False, False,
                                                                        frozenset(), False, False))
     # tables being read back were most likely drawn with the defaults, so unset options take those
@@ -1561,10 +1561,6 @@ def _highlighter_cmd(choice: str):
             if exe:
                 return [exe, "--syntax=markdown", "-O", "truecolor" if truecolor else "xterm256"]
     return None
-
-
-def _is_bat(exe: str) -> bool:
-    return os.path.basename(exe) in ("bat", "batcat")
 
 
 def _find_andre_simon_highlight():
