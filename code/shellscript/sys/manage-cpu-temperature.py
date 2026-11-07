@@ -1,0 +1,1317 @@
+#!/usr/bin/env python3
+"""
+manage-cpu-temperature - keep the CPU cool and the fan quiet.
+
+A Python rewrite of manage_cpu_temperature.sh, adding criteria that can
+drop the maximum clock rate when the machine is barely used:
+
+  * temperature hysteresis (boost / calm / cool, as in the shell script)
+  * shift rules: sustained low overall CPU usage lowers the cap
+  * idle gate: optionally require the user to be idle, too (X11 for now)
+  * burst rules: a sudden need for power exits usage-based limiting
+
+Every matching criterion proposes a frequency cap, and the LOWEST
+proposal wins ("whichever is lower trumps the other").  A cap of
+"boost" means: leave the CPU at full speed.
+
+Milestone 1 (this file): Linux + X11 only.
+Milestone 2 (later): idle detection on Wayland, via D-Bus.
+
+Read-only helpers (no root needed):
+  manage-cpu-temperature.py --print-cores
+  manage-cpu-temperature.py --stats            (defaults to 5m,6h,3d)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+
+PROG = "manage-cpu-temperature"
+
+DEFAULT_CONFIG_PATH = "~/.config/manage-cpu-temperature/config.toml"
+DEFAULT_LOG_PATH = "~/.local/state/manage-cpu-temperature/log.jsonl"
+
+MAX_HISTORY_SAMPLES = 1800  # 30 min at 1s sampling; plenty for all rules
+
+
+# --------------------------------------------------------------------------
+# Default config, written on first run.
+# --------------------------------------------------------------------------
+
+DEFAULT_CONFIG = """\
+# Configuration for {PROG}.
+#
+# Every second the program evaluates every criterion below; each matching
+# criterion proposes a clock cap, and the LOWEST one wins ("whichever is
+# lower trumps").  A cap of the machine maximum is shown as "boost".
+#
+# Toggling criteria: comment out a block, or set enabled = false inside it.
+# Changes are picked up live while running with -w, or via `kill -HUP <pid>`.
+#
+# Units: temperatures °C, usage percent, times seconds, frequencies MHz.
+
+# Seconds between samples.  1s gives fast burst detection at a small cost
+# from our own process.
+sampling_seconds = 1.0
+
+# On AC power: true reproduces the old shell script's behaviour (never
+# manage anything while charging); false (default) keeps all criteria
+# active on AC too - useful for testing, and keeps the fan quiet while
+# plugged in.
+ignore_on_ac = false
+
+# --- Logging (for later analysis) -------------------------------------------
+# One JSON line per sample plus event lines.  Roughly 15-20 MB/day at 1s.
+# Default: ~/.local/state/manage-cpu-temperature/log.jsonl
+logging = true
+# log_path = "~/logs/manage-cpu-temperature.jsonl"
+
+# --- Temperature criteria (the behaviour of the shell script) ---------------
+# Sensor is auto-detected: the kernel coretemp driver if present, else the
+# `sensors` command.  If neither works these criteria are skipped with a
+# warning, and usage criteria still apply.
+
+[temperature]
+sensor = "auto"          # "auto", "coretemp", "sensors" or "none"
+
+# Hysteresis steps, hottest first: rising past enter_temp climbs by one
+# step per sample; falling below exit_temp drops by one step.  This keeps
+# the state from flapping around the thresholds.
+[[temperature.step]]
+enter_temp = 50          # hot: limit to 900MHz
+exit_temp = 46
+cap_mhz = 900
+
+[[temperature.step]]
+enter_temp = 54          # hotter: limit to 400MHz
+exit_temp = 48
+cap_mhz = 400
+
+# --- Shift rules: drop the cap when the machine is under-used ---------------
+# Clips in when the average usage of ALL CORES COMBINED stays below
+# avg_usage_below percent for `seconds` full seconds.  If idling is
+# enabled in [idle] the user must be idle too.  A burst resets the window,
+# so the usage must be low again for another full `seconds` to re-clip.
+[[shift_rule]]
+enabled = true
+avg_usage_below = 10.0   # percent
+seconds = 120
+cap_mhz = 400
+
+[[shift_rule]]
+enabled = true
+avg_usage_below = 20.0
+seconds = 120
+cap_mhz = 900
+
+# Identical-shaped rules can be added freely, e.g. a 2GHz mid tier:
+# [[shift_rule]]
+# avg_usage_below = 30.0
+# seconds = 60
+# cap_mhz = 2000
+
+# --- Burst rules: full speed the moment real work appears -------------------
+# Burst rules only exit usage-based limiting; the temperature machine
+# still applies if the chip is hot.
+# type = "aggregate_above":  average combined usage over `seconds` > value
+# type = "busiest_core_above":  any single core over value in any sample
+#   (robust against the scheduler moving a pegged thread between cores)
+[[burst_rule]]
+enabled = true
+type = "aggregate_above"
+value = 25.0
+seconds = 2
+
+[[burst_rule]]
+enabled = true
+type = "busiest_core_above"
+value = 90.0
+seconds = 2
+
+# The "smeared pegged core" heuristic: one core's worth of work spread
+# evenly across the machine (the scheduler dodges between cores).  On an
+# 8-core machine this fires at 95/8 = 11.9% aggregate - barely above the
+# 10% shift rule above, so it can cause drop/boost oscillation.  Off by
+# default; enable and watch the logs to decide.
+# [[burst_rule]]
+# type = "aggregate_above"
+# per_core = 95.0    # meaning: value = 95 / number-of-cores
+# seconds = 2
+
+# --- Idle gate (optional AND-condition for shift rules) ---------------------
+# If enabled, shift rules additionally require the user to have been idle
+# for at least this many seconds, and touching the mouse/keyboard exits
+# usage-limiting as if a burst had fired.  Requires `xprintidle` (X11; a
+# Wayland source comes later).  Default off: user activity is irrelevant.
+[idle]
+enabled = false
+seconds = 60
+# command = "xprintidle"     # override only for exotic setups
+
+# --- Applying the cap -------------------------------------------------------
+[apply]
+enabled = true
+# If you disable this the program only *decides* and never touches the
+# hardware - handy for observing the log without clipping your machine
+# (it also then needs no root privileges).
+# {cap} is replaced with e.g. "900MHz" or "4.70GHz".
+command = "cpupower frequency-set -u {cap}"
+"""
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+def log_time(stamp: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp))
+
+
+def fmt_freq_mhz(mhz: int) -> str:
+    """4700 -> '4.70GHz', 900 -> '900MHz'."""
+    if mhz >= 1000:
+        return f"{mhz / 1000:.2f}GHz"
+    return f"{mhz}MHz"
+
+
+def home_of_current_user() -> str:
+    """Home directory of the user we are running for.
+
+    Under sudo we want the INVOKING user's home (for ~-paths in the config,
+    e.g. log_path), not root's.
+    """
+    su = os.environ.get("SUDO_USER")
+    if su:
+        try:
+            return pwd.getpwnam(su).pw_dir
+        except KeyError:
+            pass
+    return os.path.expanduser("~")
+
+
+def expand_path(p: str) -> Path:
+    """Expand ~ against the invoking user's home, sudo-aware.
+
+    We must expand ~ ourselves: under sudo HOME is root's, so items like
+    log_path = "~/logs/..." would otherwise land in /root.
+    """
+    if p.startswith("~"):
+        p = home_of_current_user() + p[1:]
+    return Path(os.path.expanduser(p)).resolve()
+
+
+# --------------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------------
+
+class ConfigError(Exception):
+    pass
+
+
+class Config:
+    """Loads, validates and exposes config values. Reload-safe."""
+
+    def __init__(self, path: Path, noisy: bool = True):
+        self.path = path
+        self.raw: dict = {}
+        self.mtime: float = 0.0
+        self.warnings: list[str] = []
+        self._load(initial=True, noisy=noisy)
+
+    # -- keys we know about, for validation warnings --------------------
+    KNOWN_TOP = {"sampling_seconds", "ignore_on_ac", "logging", "log_path",
+                 "temperature", "shift_rule", "burst_rule", "idle", "apply"}
+    KNOWN = {
+        "temperature": {"sensor"},
+        "temperature.step": {"enabled", "enter_temp", "exit_temp", "cap_mhz"},
+        "shift_rule": {"enabled", "avg_usage_below", "seconds", "cap_mhz"},
+        "burst_rule": {"enabled", "type", "value", "per_core", "seconds"},
+        "idle": {"enabled", "seconds", "command"},
+        "apply": {"enabled", "command"},
+    }
+
+    def _load(self, initial: bool, noisy: bool = True):
+        try:
+            text = self.path.read_text()
+        except FileNotFoundError:
+            raise ConfigError(f"config file not found: {self.path}")
+        except OSError as e:
+            raise ConfigError(f"cannot read {self.path}: {e}")
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
+            raise ConfigError(f"bad config in {self.path}: {e}")
+
+        self.mtime = self.path.stat().st_mtime
+        self.warnings = []
+        for k in data:
+            if k not in self.KNOWN_TOP:
+                self.warnings.append(f"unknown top-level key {k!r}")
+        self.raw = data or {}
+
+        # Scalars --------------------------------------------------------
+        self.sampling = float(self.raw.get("sampling_seconds", 1.0))
+        if not (0.1 <= self.sampling <= 60):
+            self.warnings.append("sampling_seconds out of sane range; using 1")
+            self.sampling = 1.0
+        self.ignore_on_ac = bool(self.raw.get("ignore_on_ac", False))
+        self.logging = bool(self.raw.get("logging", False))
+        self.log_path = expand_path(str(self.raw.get("log_path", DEFAULT_LOG_PATH)))
+
+        # Temperature ------------------------------------------------------
+        temp = self.raw.get("temperature", {})
+        for k in temp:
+            if k not in self.KNOWN["temperature"] and k != "step":
+                self.warnings.append(f"[temperature]: unknown key {k!r}")
+        self.sensor_mode = str(temp.get("sensor", "auto")).lower()
+        if self.sensor_mode not in ("auto", "coretemp", "sensors", "none"):
+            self.warnings.append(f"[temperature] sensor mode {self.sensor_mode!r} unknown; using auto")
+            self.sensor_mode = "auto"
+
+        temp_steps = []
+        for step in temp.get("step", []):
+            missing = {"enter_temp", "exit_temp", "cap_mhz"} - set(step)
+            for k in step:
+                if k not in self.KNOWN["temperature.step"]:
+                    self.warnings.append("[[temperature.step]]: unknown key " + repr(k))
+            if missing:
+                self.warnings.append(f"[[temperature.step]] missing {sorted(missing)}; step ignored")
+                continue
+            if step.get("enabled", True):
+                temp_steps.append({
+                    "enter": float(step["enter_temp"]),
+                    "exit": float(step["exit_temp"]),
+                    "cap": int(step["cap_mhz"]),
+                })
+        # Escalation order: coolest enter first.
+        temp_steps.sort(key=lambda s: (s["enter"], s["cap"]))
+        self.temp_steps = temp_steps
+        self.temp_steps_key = tuple(sorted((s["enter"], s["exit"], s["cap"]) for s in temp_steps))
+
+        # Shift rules ------------------------------------------------------
+        shift_rules = []
+        for rule in self.raw.get("shift_rule", []):
+            for k in rule:
+                if k not in self.KNOWN["shift_rule"]:
+                    self.warnings.append("[[shift_rule]]: unknown key " + repr(k))
+            missing = {"avg_usage_below", "seconds", "cap_mhz"} - set(rule)
+            if missing:
+                self.warnings.append(f"[[shift_rule]] missing {sorted(missing)}; rule ignored")
+                continue
+            if rule.get("enabled", True):
+                shift_rules.append({
+                    "avg_below": float(rule["avg_usage_below"]),
+                    "seconds": float(rule["seconds"]),
+                    "cap": int(rule["cap_mhz"]),
+                })
+        self.shift_rules = shift_rules
+
+        # Burst rules ------------------------------------------------------
+        burst_rules = []
+        for rule in self.raw.get("burst_rule", []):
+            for k in rule:
+                if k not in self.KNOWN["burst_rule"]:
+                    self.warnings.append("[[burst_rule]]: unknown key " + repr(k))
+            rtype = str(rule.get("type", "aggregate_above")).lower()
+            if rtype not in ("aggregate_above", "busiest_core_above"):
+                self.warnings.append(f"[[burst_rule]] type {rtype!r} unknown; rule ignored")
+                continue
+            if "value" not in rule and "per_core" not in rule:
+                self.warnings.append("[[burst_rule]] needs 'value' or 'per_core'; rule ignored")
+                continue
+            if rule.get("enabled", True):
+                burst_rules.append({
+                    "type": rtype,
+                    "value": float(rule.get("value", 0.0)),
+                    "per_core": float(rule.get("per_core", 0.0)),
+                    "seconds": float(rule.get("seconds", 2)),
+                })
+        self.burst_rules = burst_rules
+
+        # Idle gate --------------------------------------------------------
+        idle = self.raw.get("idle", {})
+        for k in idle:
+            if k not in self.KNOWN["idle"]:
+                self.warnings.append("[idle]: unknown key " + repr(k))
+        self.idle_enabled = bool(idle.get("enabled", False))
+        self.idle_seconds = float(idle.get("seconds", 60))
+        self.idle_command = idle.get("command", "xprintidle")
+
+        # Applying ---------------------------------------------------------
+        app = self.raw.get("apply", {})
+        for k in app:
+            if k not in self.KNOWN["apply"]:
+                self.warnings.append("[apply]: unknown key " + repr(k))
+        self.apply_enabled = bool(app.get("enabled", True))
+        self.apply_command = str(app.get("command", "cpupower frequency-set -u {cap}"))
+
+        if noisy and self.warnings:
+            for w in self.warnings:
+                print(f"config warning: {w}", file=sys.stderr)
+            self.warnings = []  # mention each warning once per load
+
+    def reload(self) -> bool:
+        """Returns True if the file changed and was re-loaded."""
+        try:
+            mt = self.path.stat().st_mtime
+        except OSError:
+            return False
+        if mt <= self.mtime:
+            return False
+        try:
+            self._load(initial=False)
+            print(f"{log_time(time.time())} config reloaded from {self.path}", flush=True)
+        except ConfigError as e:
+            print(f"{log_time(time.time())} config reload FAILED, keeping old config: {e}",
+                  file=sys.stderr, flush=True)
+            return False
+        return True
+
+
+def ensure_default_config(path: Path) -> None:
+    """Write the default config if it does not exist yet."""
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(DEFAULT_CONFIG.replace("{PROG}", PROG))
+    print(f"{PROG}: wrote default config to {path} - edit it to taste; "
+          f"defaults are safe to run with.", flush=True)
+
+
+# --------------------------------------------------------------------------
+# Hardware samplers
+# --------------------------------------------------------------------------
+
+class UsageSampler:
+    """Per-core + aggregate CPU usage percentages decoded from /proc/stat."""
+
+    def __init__(self):
+        # name -> (idle_ticks, total_ticks)
+        self.prev: dict[str, tuple[int, int]] = {}
+        self.ncpu = os.cpu_count() or 1
+
+    def sample(self) -> dict[str, float]:
+        """Returns {'agg':X, 'core':[per-core %...]}; missing keys on the
+        very first call (a delta needs two samples)."""
+        rows: dict[str, tuple[int, int]] = {}
+        try:
+            with open("/proc/stat", "rb") as f:
+                for line_b in f:
+                    line = line_b.decode()
+                    if not line.startswith("cpu"):
+                        continue
+                    parts = line.split()
+                    name, fields = parts[0], [int(x) for x in parts[1:10]]
+                    idle_frac = fields[3] + fields[4]          # idle + iowait
+                    total = sum(fields[:8])                    # exclude *guest* double-count
+                    rows[name] = (idle_frac, total)
+        except OSError as e:
+            print(f"{PROG}: cannot read /proc/stat: {e}", file=sys.stderr)
+            return {}
+
+        out: dict[str, float] = {}
+        for name, (idle_frac, total) in rows.items():
+            prev = self.prev.get(name)
+            self.prev[name] = (idle_frac, total)
+            if prev is None:
+                continue
+            didle, dtotal = idle_frac - prev[0], total - prev[1]
+            if dtotal > 0:
+                out[name] = (dtotal - didle) / dtotal * 100.0
+
+        result: dict[str, float] = {}
+        if "cpu" in out:
+            result["agg"] = out["cpu"]
+        cores = [out[f"cpu{i}"] for i in range(self.ncpu) if f"cpu{i}" in out]
+        if len(cores) == self.ncpu:
+            result["cores"] = cores
+            result["busiest"] = max(cores)
+        return result
+
+
+class Temps:
+    """Core temperature readings, °C.  Prefers coretemp sysfs, falls back
+    to the `sensors` command.  Re-probes sysfs on failure, so a driver
+    that comes back is picked up again."""
+
+    def __init__(self, mode: str):
+        self.mode = mode
+        self.hwdir: Path | None = None
+        self.warned = False
+        self.sensors_re = re.compile(r"^(Core\s*\d+):\s*\+?(\d+)")
+
+    def set_mode(self, mode: str):
+        self.mode = mode
+
+    def _find_coretemp(self) -> Path | None:
+        for cand in Path("/sys/class/hwmon").glob("hwmon*"):
+            try:
+                if (cand / "name").read_text().strip() == "coretemp":
+                    return cand
+            except OSError:
+                continue
+        return None
+
+    def _from_sensors(self) -> list[int] | None:
+        try:
+            out = subprocess.run(["sensors"], capture_output=True, text=True,
+                                 timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        vals = [int(m.group(2)) for m in self.sensors_re.finditer(out)]
+        return vals or None
+
+    def read(self) -> list[int] | None:
+        """List of per-core temperature ints, or None when unavailable."""
+        if self.mode == "none":
+            return None
+        if self.mode in ("auto", "coretemp"):
+            try:
+                vals = self._read_sysfs()
+                if vals:
+                    return vals
+            except OSError:
+                self.hwdir = None
+        return self._from_sensors()
+
+    def _read_sysfs(self) -> list[int]:
+        d = self.hwdir
+        if d is None:
+            d = self.hwdir = self._find_coretemp()
+        if d is None:
+            return []
+        core_vals: list[int] = []
+        all_vals: list[int] = []
+        for p in sorted(d.glob("temp*_input")):
+            try:
+                celsius = int(p.read_text().strip()) // 1000
+            except (OSError, ValueError):
+                continue
+            all_vals.append(celsius)
+            label_file = p.with_name(p.name.replace("_input", "_label"))
+            try:
+                label = label_file.read_text().strip()
+            except OSError:
+                label = ""
+            if label.lower().startswith("core"):
+                core_vals.append(celsius)
+        # Prefer the per-core readings; only fall back to everything
+        # (which may include a Package sensor) when labels are absent.
+        return core_vals or all_vals
+
+
+class IdleReader:
+    """Milliseconds since the user's last input via xprintidle (X11)."""
+
+    def __init__(self, command: str | None):
+        self.command = command
+        self.binary = shutil.which(command) if command else None
+        self.warned = False
+
+    def set_command(self, cmd: str):
+        if cmd != self.command:
+            self.command = cmd
+            self.binary = shutil.which(cmd) if cmd else None
+            self.warned = False
+
+    def read_ms(self) -> int | None:
+        """Idle ms, or None if unavailable (negative never happens)."""
+        if self.command is None:
+            return None
+        if self.binary is None:
+            if not self.warned:
+                print(f"{PROG}: idle command {self.command!r} is not installed "
+                      f"- user-idle readings unavailable", file=sys.stderr, flush=True)
+                self.warned = True
+            return None
+        try:
+            out = subprocess.run([self.binary], capture_output=True, text=True,
+                                 timeout=3).stdout.strip()
+            return int(out)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            # e.g. DISPLAY unset, X gone, Wayland session
+            if not self.warned:
+                print(f"{PROG}: failed to run {self.command!r} - is this an X11 "
+                      f"session? (milestone 2 adds Wayland support)",
+                      file=sys.stderr, flush=True)
+                self.warned = True
+            return None
+
+
+class FanReader:
+    """Fan RPM via hwmon fan*_input.  Returns None where not exposed
+    (true on this ASUS machine, sadly)."""
+
+    def __init__(self):
+        self.files: list[tuple[str, Path]] | None = None
+
+    def _probe(self):
+        self.files = []
+        for d in Path("/sys/class/hwmon").glob("hwmon*"):
+            try:
+                chip = (d / "name").read_text().strip()
+            except OSError:
+                continue
+            for p in d.glob("fan*_input"):
+                label = p.name.removesuffix("_input")
+                self.files.append((f"{chip}.{label}" if len(self.files) > 0 else chip, p))
+
+    def read(self) -> dict[str, int] | None:
+        if self.files is None:
+            self._probe()
+        if not self.files:
+            return None
+        out: dict[str, int] = {}
+        for name, p in self.files:
+            try:
+                out[name] = int(p.read_text().strip())
+            except (OSError, ValueError):
+                continue
+        return out or None
+
+
+def on_ac_power() -> bool | None:
+    """True/False from the battery status; None when no batteries exist."""
+    seen_battery = False
+    try:
+        entries = sorted(Path("/sys/class/power_supply").glob("*"))
+    except OSError:
+        return None
+    for d in entries:
+        status = d / "status"
+        if not status.is_file():
+            continue
+        try:
+            val = status.read_text().strip().upper()
+        except OSError:
+            continue
+        if val.startswith(("CHARGING", "FULL")):
+            return True
+        if val == "DISCHARGING":
+            seen_battery = True
+    return False if seen_battery else None
+
+
+def read_max_freq() -> int:
+    """Machine max frequency in MHz from sysfs (fallback 2400)."""
+    for f in ("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq",
+              "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"):
+        try:
+            return int(Path(f).read_text().strip()) // 1000
+        except (OSError, ValueError):
+            continue
+    return 2400
+
+
+def read_min_freq() -> int:
+    for f in ("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq",
+              "/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq"):
+        try:
+            return int(Path(f).read_text().strip()) // 1000
+        except (OSError, ValueError):
+            continue
+    return 400
+
+
+def read_governors() -> tuple[str | None, str | None]:
+    cur = avail = None
+    try:
+        cur = (Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+               .read_text().strip())
+    except OSError:
+        pass
+    try:
+        avail = (Path("/sys/devices/system/cpu/cpu0/cpufreq/"
+                      "scaling_available_governors").read_text().strip())
+    except OSError:
+        pass
+    return cur, avail
+
+
+def read_current_freqs() -> list[int] | None:
+    vals = []
+    cpu_root = Path("/sys/devices/system/cpu")
+    for d in sorted(cpu_root.glob("cpu[0-9]*")):
+        p = d / "cpufreq" / "scaling_cur_freq"
+        try:
+            vals.append(int(p.read_text().strip()) // 1000)
+        except (OSError, ValueError):
+            continue
+    return vals or None
+
+
+# --------------------------------------------------------------------------
+# Decision machinery
+# --------------------------------------------------------------------------
+
+class TempMachine:
+    """The boost/calm/cool hysteresis machine from the shell script.
+
+    Steps are ordered coolest-enter first.  Rising past a hotter step's
+    enter_temp climbs one level per sample; dropping below the current
+    step's exit_temp descends one level.  State None == boost.
+    """
+
+    NAMES = {None: "boost"}
+
+    def __init__(self, steps: list[dict]):
+        self.steps = steps
+        self.state_idx: int | None = None
+        self.steps_key = tuple(sorted((s["enter"], s["exit"], s["cap"])
+                                      for s in steps))
+        for i, s in enumerate(steps):
+            self.NAMES.setdefault(i, f"calm{i}" if len(steps) > 2 else "calm")
+
+    def name(self) -> str:
+        return self.NAMES[self.state_idx]
+
+    def update(self, temp: int | None) -> int | None:
+        """Returns the cap this machine proposes (None = full speed)."""
+        steps = self.steps
+        if temp is None or not steps:
+            return None
+        # Escalate while toasty.
+        while (self.state_idx is None and temp > steps[0]["enter"]) or \
+              (self.state_idx is not None
+               and self.state_idx + 1 < len(steps)
+               and temp > steps[self.state_idx + 1]["enter"]):
+            self.state_idx = 0 if self.state_idx is None else self.state_idx + 1
+        # Cool down one level at a time.
+        if self.state_idx is not None and temp < steps[self.state_idx]["exit"]:
+            self.state_idx = (None if self.state_idx == 0 else self.state_idx - 1)
+        return None if self.state_idx is None else steps[self.state_idx]["cap"]
+
+
+def eval_shift_rules(rules: list[dict], history: deque, now: float,
+                     reset_t: float, idle_needed: bool,
+                     idle_ms: int | None, idle_req_ms: float,
+                     sampling: float) -> list[dict]:
+    """Rules whose 120s-ish window has been quiet (and idle, if gated)."""
+    matches = []
+    for rule in rules:
+        win = [s for s in history
+               if now - rule["seconds"] <= s["t"] <= now and s["t"] > reset_t
+               and s.get("agg") is not None]
+        if not win:
+            continue
+        # Require a full window of samples, not just one instant.
+        span = win[-1]["t"] - win[0]["t"] + sampling
+        if span + 0.05 < rule["seconds"]:
+            continue
+        avg = sum(s["agg"] for s in win) / len(win)
+        if avg >= rule["avg_below"]:
+            continue
+        if idle_needed and (idle_ms is None or idle_ms < idle_req_ms):
+            continue
+        matches.append(rule)
+    return matches
+
+
+def eval_burst_rules(rules: list[dict], history: deque, now: float,
+                     ncpu: int) -> list[dict]:
+    """Rules that detect current demand for power."""
+    matches = []
+    for rule in rules:
+        win = [s for s in history if s["t"] is not None
+               and now - rule["seconds"] <= s["t"] <= now]
+        if not win:
+            continue
+        if rule["type"] == "aggregate_above":
+            vals = [s["agg"] for s in win if s.get("agg") is not None]
+            if not vals:
+                continue
+            thr = (rule["value"] if "value" in rule and rule["value"]
+                   else rule["per_core"] / ncpu)
+            avg = sum(vals) / len(vals)
+            if avg > thr:
+                matches.append(rule)
+        else:  # busiest_core_above
+            if any((s.get("busiest") is not None and s["busiest"] >= rule["value"])
+                   for s in win):
+                matches.append(rule)
+    return matches
+
+
+# --------------------------------------------------------------------------
+# The daemon
+# --------------------------------------------------------------------------
+
+class Manager:
+    def __init__(self, args):
+        self.verbose = args.verbose
+        self.watch = args.watch
+        self.stop = False
+        self.hup = False
+
+        self.cfg_path = expand_path(args.config or DEFAULT_CONFIG_PATH)
+        ensure_default_config(self.cfg_path)
+        self.cfg = Config(self.cfg_path, noisy=True)
+
+        self.max_freq = read_max_freq()
+        self._applied_marker = object()
+        self.applied = self._applied_marker   # sentinel: first apply always runs
+
+        self.usage = UsageSampler()
+        self.temps = Temps(self.cfg.sensor_mode)
+        self.temp_machine = TempMachine(self.cfg.temp_steps)
+        self.idle = IdleReader(self.cfg.idle_command if self.cfg.idle_enabled
+                               else None)
+        # Idle is always sampled & logged for future analysis, even when the
+        # gate criterion is disabled (plain xprintidle runner):
+        self.idle_logger = IdleReader("xprintidle")
+        self.fan = FanReader()
+
+        self.history = deque(maxlen=MAX_HISTORY_SAMPLES)
+        self.reset_t = 0.0   # samples older than this cannot arm shift rules
+        self.idle_active_prev = False
+
+        self._logf = None
+        self._log_path_open = None
+
+        signal.signal(signal.SIGINT, self._sig)
+        signal.signal(signal.SIGTERM, self._sig)
+        try:
+            signal.signal(signal.SIGHUP, self._hup)
+        except (AttributeError, OSError):
+            pass
+
+    # ------------------------------------------------------------------
+    def _sig(self, signum, _frame):
+        self.stop = True
+
+    def _hup(self, _signum, _frame):
+        self.hup = True
+
+    def vprint(self, msg: str):
+        if self.verbose >= 1:
+            print(f"{log_time(time.time())} {msg}", flush=True)
+
+    def vvprint(self, msg: str):
+        if self.verbose >= 2:
+            print(f"{log_time(time.time())} {msg}", flush=True)
+
+    # ------------------------------------------------------------------
+    def jsonlog(self, record: dict):
+        if not self.cfg.log_path:
+            return
+        if self.cfg.logging:
+            if self._log_path_open != self.cfg.log_path:
+                if self._logf:
+                    self._logf.close()
+                try:
+                    self.cfg.log_path.parent.mkdir(parents=True, exist_ok=True)
+                    self._logf = open(self.cfg.log_path, "a")
+                    self._log_path_open = self.cfg.log_path
+                except OSError as e:
+                    print(f"{PROG}: cannot open log {self.cfg.log_path}: {e}",
+                          file=sys.stderr, flush=True)
+                    self.cfg.log_path = None
+                    return
+            self._logf.write(json.dumps(record, separators=(",", ":")) + "\n")
+            self._logf.flush()
+
+    # ------------------------------------------------------------------
+    def maybe_reload(self):
+        reloaded = False
+        if self.hup:
+            self.hup = False
+            reloaded = self.cfg.reload()
+        elif self.watch:
+            reloaded = self.cfg.reload()
+        if not reloaded:
+            return
+        self.temps.set_mode(self.cfg.sensor_mode)
+        if self.temp_machine.steps_key != self.cfg.temp_steps_key:
+            self.temp_machine = TempMachine(self.cfg.temp_steps)
+            self.vprint("temperature steps changed: temp state reset to boost")
+        self.idle.set_command(self.cfg.idle_command if self.cfg.idle_enabled else None)
+        self.idle_logger.set_command("xprintidle")
+
+    # ------------------------------------------------------------------
+    def apply_cap(self, cap: int | None, src: str | None):
+        """Apply the cap (MHz or None = full speed) if it changed."""
+        if cap == self.applied:
+            return
+        prev = self.applied
+        formatted = fmt_freq_mhz(cap if cap is not None else self.max_freq)
+        if self.cfg.apply_enabled:
+            cmd = self.cfg.apply_command.replace("{cap}", formatted)
+            try:
+                parts = shlex.split(cmd)
+                res = subprocess.run(parts, capture_output=True, text=True)
+                if res.returncode != 0:
+                    print(f"{PROG}: apply command failed rc={res.returncode}: "
+                          f"{cmd}\n{res.stderr.strip()}", file=sys.stderr, flush=True)
+            except OSError as e:
+                print(f"{PROG}: cannot run apply command: {e}", file=sys.stderr)
+        self.applied = cap
+        if prev in (None, self._applied_marker) and cap is None:
+            return  # nothing to record: startup with an uncapped decision
+        freqs = read_current_freqs()
+        fmin = min(freqs) if freqs else None
+        prev_txt = "boost" if prev is None or prev is self._applied_marker else fmt_freq_mhz(prev)
+        new_txt = "boost" if cap is None else fmt_freq_mhz(cap)
+        msg = f"Cap: {prev_txt} -> {new_txt} ({src or 'startup'})"
+        if fmin is not None:
+            msg += f" [current min freq {fmt_freq_mhz(fmin)}]"
+        print(f"{log_time(time.time())} {msg}", flush=True)
+        self.jsonlog({"typ": "cap", "t": round(time.time(), 3),
+                      "from": None if prev in (None, self._applied_marker) else prev,
+                      "to": cap, "src": src})
+
+    # ------------------------------------------------------------------
+    def decide(self, now: float, tmax: int | None, idle_ms: int | None,
+               ac: bool | None):
+        """The heart: propose caps from every criterion, pick the lowest."""
+        temp_state = self.temp_machine.name()
+        if self.cfg.ignore_on_ac and ac:
+            # Old shell-script behaviour: on AC power, manage nothing.
+            # The temp machine is left untouched (it resumes when off AC).
+            return None, "on_ac", temp_state
+
+        temp_cap = self.temp_machine.update(tmax)
+        temp_state = self.temp_machine.name()
+
+        ncpu = self.usage.ncpu
+
+        # -- burst rules -------------------------------------------------
+        bursts = eval_burst_rules(self.cfg.burst_rules, self.history, now, ncpu)
+        if bursts:
+            self.reset_t = now
+            names = []
+            for b in bursts:
+                if "value" in b and b["value"]:
+                    thr = f"{b['value']:g}"
+                else:
+                    thr = f"{b['per_core']:g}/{ncpu}"
+                names.append(f"{b['type']}:{thr}")
+            self.vprint(f"burst! ({', '.join(names)}): usage-limiting cleared")
+            self.jsonlog({"typ": "burst", "t": round(now, 3), "rules": names})
+
+        # -- idle gate: wake on user activity -----------------------------
+        idle_req_ms = self.cfg.idle_seconds * 1000
+        idle_now = (self.cfg.idle_enabled and idle_ms is not None
+                    and idle_ms >= idle_req_ms)
+        if self.cfg.idle_enabled and self.idle_active_prev and not idle_now:
+            self.reset_t = now
+            self.vprint("wake! user stopped being idle: usage-limiting cleared")
+            self.jsonlog({"typ": "wake", "t": round(now, 3)})
+        self.idle_active_prev = idle_now
+
+        # -- shift rules ---------------------------------------------------
+        usage_cap: int | None = None
+        usage_matches = eval_shift_rules(
+            self.cfg.shift_rules, self.history, now, self.reset_t,
+            self.cfg.idle_enabled, idle_ms, idle_req_ms, self.cfg.sampling)
+        if usage_matches:
+            usage_cap = min(r["cap"] for r in usage_matches)
+
+        # -- combine: whichever is lower trumps ----------------------------
+        proposals: list[tuple[str | None, int | None]] = []
+        if temp_cap is not None:
+            proposals.append((f"temp:{temp_state}", temp_cap))
+        if usage_cap is not None:
+            proposals.append(("usage", usage_cap))
+        if not proposals:
+            return None, "", temp_state
+        src, cap = min(proposals, key=lambda p: p[1] if p[1] is not None else 1 << 30)
+        return cap, src, temp_state
+
+    # ------------------------------------------------------------------
+    def run(self):
+        cfg = self.cfg
+        print(f"{PROG}: pid {os.getpid()}, config {self.cfg_path}, "
+              f"sampling every {cfg.sampling:g}s, "
+              f"max freq {fmt_freq_mhz(self.max_freq)}", flush=True)
+        if cfg.logging:
+            print(f"{PROG}: logging to {cfg.log_path}", flush=True)
+        if cfg.logging:
+            print(f"{PROG}: watching {self.cfg_path} for changes (-w)", flush=True)
+        status_note = "ctrl-c to stop"
+        print(f"{PROG}: {status_note}", flush=True)
+
+        # Prime the usage sampler so the second sample has deltas.
+        self.usage.sample()
+
+        tick = 0
+        while not self.stop:
+            started = time.time()
+            self.maybe_reload()
+
+            use = self.usage.sample()
+            idle_ms = self.idle_logger.read_ms()
+            ac = on_ac_power()
+            fan = self.fan.read()
+            temp_vals = self.temps.read()
+
+            rec_t = time.time()
+            sample = {
+                "t": round(rec_t, 3),
+                "agg": round(use["agg"], 1) if "agg" in use else None,
+                "cores": [round(c, 1) for c in use["cores"]] if "cores" in use else None,
+                "busiest": round(use["busiest"], 1) if "busiest" in use else None,
+                "temp": temp_vals,
+                "tmax": max(temp_vals) if temp_vals else None,
+                "idle": idle_ms,
+                "ac": ac,
+                "fan": fan,
+            }
+            self.history.append(sample)
+
+            cap, src, temp_state = self.decide(rec_t, sample["tmax"],
+                                               idle_ms, ac)
+            src_logged = src if src else "boost"
+            sample["cap"] = cap
+            sample["src"] = src_logged
+            sample["st"] = temp_state
+            self.jsonlog({"typ": "sample", **sample})
+
+            self.apply_cap(cap, src or None)
+
+            tick += 1
+            if self.verbose >= 2 or (self.verbose >= 1 and tick % 15 == 0):
+                self.vprint(self.statusline(sample))
+            # Sleep out the rest of the interval.
+            nap = self.cfg.sampling - (time.time() - started)
+            if nap > 0:
+                time.sleep(nap)
+
+        # exiting: restore full speed so the machine isn't left clipped
+        if self.applied is not self._applied_marker:
+            self.vprint("exiting: restoring full speed")
+            self.apply_cap(None, "on_exit")
+        self.jsonlog({"typ": "exit", "t": round(time.time(), 3)})
+        if self._logf:
+            self._logf.close()
+
+    def statusline(self, sample: dict) -> str:
+        pay = []
+        for k in ("cap", "src", "st"):
+            v = sample.get(k)
+            pay.append(f"{k}={v if v is None else v!r}")
+        agg = sample.get("agg")
+        pay.append(f"agg={agg if agg is None else f'{agg:.1f}%'}")
+        if sample.get("temp") is not None:
+            pay.append(f"tmax={sample.get('tmax')}C")
+        if sample.get("idle") is not None:
+            pay.append(f"idle={sample['idle']/1000.0:.0f}s")
+        if sample.get("ac") is not None:
+            pay.append(f"ac={sample['ac']}")
+        return "sample " + " ".join(pay)
+
+
+# --------------------------------------------------------------------------
+# --print-cores
+# --------------------------------------------------------------------------
+
+def print_cores(cfg_path: Path):
+    cores = os.cpu_count() or 1
+    maxf, minf = read_max_freq(), read_min_freq()
+    cur, avail = read_governors()
+    diffs = read_current_freqs()
+
+    print(f"Cores: {cores}")
+    print(f"Governor: {cur or 'unknown'}"
+          f"   (available: {avail or 'unknown'})")
+    print(f"Frequency range: {fmt_freq_mhz(minf)} - {fmt_freq_mhz(maxf)}")
+    if diffs and len(diffs) == cores:
+        print("Per-core current frequency (MHz): "
+              + " ".join(str(f) for f in diffs))
+
+    # temperatures
+    temps = Temps("auto").read()
+    if temps:
+        print(f"Temperature per core (°C): " + " ".join(str(t) for t in temps)
+              + f"   (max {max(temps)}°C)")
+    else:
+        print("Temperature: no coretemp sensor found "
+              "(check `sensors` works)")
+
+    # idle, if available on X11
+    idle = IdleReader("xprintidle").read_ms()
+    if idle is not None:
+        print(f"User idle: {idle/1000.0:.0f}s")
+
+    ac = on_ac_power()
+    if ac is not None:
+        print(f"On AC power: {'yes' if ac else 'no'}")
+    else:
+        print("On AC power: unknown (no battery)")
+
+    # ~1s usage snapshot
+    try:
+        us = UsageSampler()
+        us.sample()
+        print("Sampling usage for 1s ...")
+        time.sleep(1.0)
+        use = us.sample()
+        if "agg" in use:
+            print(f"Usage snapshot (1s avg): aggregate {use['agg']:.1f}%, "
+                  f"busiest core {use.get('busiest', 0):.1f}%, "
+                  f"per-core " + " ".join(
+                      f"{c:.0f}" for c in use.get("cores", [])))
+    except Exception as e:  # never let the snapshot break the whole report
+        print(f"Usage snapshot: unavailable ({e})")
+
+    # what our rules would actually use
+    if cfg_path.exists():
+        try:
+            cfg = Config(cfg_path)
+            print(f"Configured criteria (from {cfg_path}):")
+            for r in cfg.shift_rules:
+                print(f"  shift: avg usage < {r['avg_below']:g}% for {r['seconds']:.0f}s"
+                      f" -> cap {fmt_freq_mhz(r['cap'])}")
+            for s in cfg.temp_steps:
+                print(f"  temp:  > {s['enter']:.0f}°C (back below {s['exit']:.0f}°C)"
+                      f" -> cap {fmt_freq_mhz(s['cap'])}")
+            for b in cfg.burst_rules:
+                thr = (f"{b['value']:g}%" if "value" in b and b["value"]
+                       else f"{b['per_core']:g}/ncores")
+                print(f"  burst: {b['type']} > {thr} over {b['seconds']:.0f}s -> boost")
+            if cfg.idle_enabled:
+                print(f"  idle gate: need user idle {cfg.idle_seconds:g}s")
+            else:
+                print("  idle gate: disabled (user activity irrelevant)")
+            print("  applying: " + (cfg.apply_command if cfg.apply_enabled
+                                      else "DISABLED (decide-only mode)"))
+        except ConfigError as e:
+            print(f"Configured criteria: {e}")
+    else:
+        print(f"No config at {cfg_path} (run the daemon once to create it)")
+
+
+# --------------------------------------------------------------------------
+# --stats
+# --------------------------------------------------------------------------
+
+RANGE_RE = re.compile(r"^(\d+)([smhdw])$")
+RANGES = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+
+
+def parse_ranges(spec: str) -> list[tuple[str, int]]:
+    out = []
+    for part in spec.replace(" ", "").split(","):
+        m = RANGE_RE.match(part)
+        if not m:
+            raise SystemExit(f"{PROG}: bad --stats range {part!r} "
+                             f"(want e.g. 5m, 6h, 3d)")
+        secs = int(m.group(1)) * RANGES[m.group(2)]
+        if secs <= 0:
+            raise SystemExit(f"{PROG}: --stats range {part!r} is empty")
+        out.append((part, secs))
+    return out
+
+
+BUCKETS = [0, 5, 10, 20, 40, 70, 101]
+
+
+def run_stats(cfg_path: Path, spec: str):
+    # Which log to read: from config if it exists, else the default.
+    log_path = expand_path(DEFAULT_LOG_PATH)
+    if cfg_path.exists():
+        try:
+            cfg = Config(cfg_path)
+            log_path = cfg.log_path or log_path
+        except ConfigError:
+            pass
+    if not log_path.exists():
+        print(f"{PROG}: no log file at {log_path}")
+        print("Run the daemon with logging = true (config default) first.")
+        return
+
+    ranges = parse_ranges(spec)
+    longest = max(s for _, s in ranges)
+    cutoff = time.time() - longest
+
+    samples: list[dict] = []
+    event_list: list[tuple[float, str]] = []
+    first_t = last_t = None
+    bad = 0
+    with open(log_path, "rb") as f:
+        for line_b in f:
+            try:
+                rec = json.loads(line_b)
+            except json.JSONDecodeError:
+                bad += 1
+                continue
+            t = rec.get("t")
+            if t is None:
+                continue
+            if last_t is None or t > last_t:
+                last_t = t
+            if first_t is None or t < first_t:
+                first_t = t
+            if t < cutoff:
+                continue
+            typ = rec.get("typ")
+            if typ in ("burst", "wake", "cap"):
+                event_list.append((t, typ))
+            elif typ == "sample":
+                samples.append({k: rec.get(k) for k in
+                                ("t", "agg", "busiest", "tmax", "cap", "src",
+                                 "idle")})
+
+    if not samples:
+        print(f"{PROG}: log {log_path} has no usable samples")
+        if bad:
+            print(f"({bad} unparseable lines skipped)")
+        return
+
+    covered = last_t - first_t
+    total_lines = len(samples) + len(event_list)
+    print(f"Log: {log_path}")
+    print(f"Coverage: {log_time(first_t)} -> {log_time(last_t)} ({covered/3600:.1f}h), "
+          f"{total_lines} lines"
+          + (f", {bad} skipped" if bad else ""))
+    print()
+
+    for label, secs in ranges:
+        lo = time.time() - secs
+        win = [s for s in samples if s["t"] >= lo]
+        print(f"=== last {label} ({len(win)} samples) ===")
+        if not win:
+            print("  no data (has the log been running that long?)")
+            print()
+            continue
+        aggs = [s["agg"] for s in win if s["agg"] is not None]
+        busy = [s["busiest"] for s in win if s["busiest"] is not None]
+        tmax = [s["tmax"] for s in win if s["tmax"] is not None]
+        if aggs:
+            aggs_sorted = sorted(aggs)
+            p95 = aggs_sorted[max(0, int(0.95 * len(aggs_sorted)) - 1)]
+            print(f"  aggregate usage: avg {sum(aggs)/len(aggs):.1f}%  "
+                  f"p95 {p95:.1f}%  max {max(aggs):.1f}%")
+        if busy:
+            print(f"  busiest core:    avg {sum(busy)/len(busy):.1f}%  "
+                  f"max {max(busy):.1f}%")
+        if tmax:
+            print(f"  temp max:        avg {sum(tmax)/len(tmax):.1f}°C  "
+                  f"max {max(tmax)}°C")
+        # time spent at each cap
+        caps: dict[str, int] = {}
+        srcs: dict[str, int] = {}
+        for s in win:
+            c = "boost" if s.get("cap") is None else fmt_freq_mhz(s["cap"])
+            caps[c] = caps.get(c, 0) + 1
+            srcs[str(s.get("src"))] = srcs.get(str(s.get("src")), 0) + 1
+        n = len(win)
+        if caps:
+            print("  caps applied:    " + "  ".join(
+                f"{k} {v/n*100:.0f}%" for k, v in sorted(caps.items())))
+        if srcs:
+            print("  chosen by:       " + "  ".join(
+                f"{k} {v/n*100:.0f}%" for k, v in sorted(srcs.items())))
+        idle_vals = [s["idle"] for s in win if s.get("idle") is not None]
+        if idle_vals:
+            idle60 = sum(1 for v in idle_vals if v >= 60000) / len(idle_vals)
+            print(f"  user idle:       avg {sum(idle_vals)/len(idle_vals)/1000:.0f}s"
+                  f"  ({idle60*100:.0f}% of samples >= 60s)")
+        # a small usage histogram
+        hist = [0] * (len(BUCKETS) - 1)
+        for a in aggs:
+            for i in range(len(hist)):
+                if a < BUCKETS[i + 1]:
+                    hist[i] += 1
+                    break
+        print("  usage histogram: " + "  ".join(
+            f"{BUCKETS[i]}-{BUCKETS[i+1]-1}%:{hist[i]/n*100:.0f}%"
+            for i in range(len(hist))))
+        # events in this window
+        n_ev = {"burst": 0, "wake": 0, "cap": 0}
+        for et, etyp in event_list:
+            if et >= lo:
+                n_ev[etyp] += 1
+        print("  events:          "
+              f"bursts {n_ev['burst']}  wakes {n_ev['wake']}  "
+              f"cap-changes {n_ev['cap']}")
+
+
+# --------------------------------------------------------------------------
+# Entry point
+# --------------------------------------------------------------------------
+
+def build_argparser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog=PROG,
+        description="Keep the CPU cool and the fan quiet. See module "
+                    "docstring for the strategy.")
+    ap.add_argument("-c", "--config", metavar="FILE",
+                    help=f"config file (default {DEFAULT_CONFIG_PATH})")
+    ap.add_argument("-w", "--watch", action="store_true",
+                    help="reload config whenever its file changes "
+                         "(SIGHUP also works)")
+    ap.add_argument("-v", "--verbose", action="count", default=0,
+                    help="-v: transitions & status; -vv: every sample")
+    ap.add_argument("--print-cores", action="store_true",
+                    help="show this machine's cores, frequencies, "
+                         "temperatures, usage snapshot and configured "
+                         "criteria, then exit (no root needed)")
+    ap.add_argument("--stats", nargs="?", const="5m,6h,3d", metavar="RANGES",
+                    help="summarise the JSONL log; RANGES e.g. '5m,6h,3d' "
+                         "(default); no root needed")
+    return ap
+
+
+def reexec_as_root(args) -> None:
+    """The daemon needs root (cpupower). Re-exec via sudo, preserving the
+    invoking user's config path and display for xprintidle."""
+    cfg = expand_path(args.config or DEFAULT_CONFIG_PATH)
+    cmd = ["sudo", "--", "env", f"PATH={os.environ.get('PATH', '/usr/bin:/bin')}"]
+    for var in ("DISPLAY", "XAUTHORITY"):
+        if var in os.environ:
+            cmd.append(f"{var}={os.environ[var]}")
+    cmd += [sys.executable, str(Path(__file__).resolve()), "-c", str(cfg)]
+    if args.watch:
+        cmd.append("-w")
+    cmd += ["-v"] * max(0, args.verbose)
+    os.execvp("sudo", cmd)
+
+
+def main() -> int:
+    args = build_argparser().parse_args()
+    cfg_path = expand_path(args.config or DEFAULT_CONFIG_PATH)
+
+    if args.print_cores:
+        print_cores(cfg_path)
+        return 0
+    if args.stats is not None:
+        run_stats(cfg_path, args.stats)
+        return 0
+
+    # Daemon route: make sure a config exists early, as the user (not root)
+    # so the file stays owned by them.
+    ensure_default_config(cfg_path)
+    try:
+        probe = Config(cfg_path)
+    except ConfigError as e:
+        print(f"{PROG}: {e}", file=sys.stderr)
+        return 1
+
+    if os.geteuid() != 0 and probe.apply_enabled:
+        # cpupower needs root; hop there.  (Decide-only mode - apply.enabled
+        # = false - deliberately needs no root.)
+        reexec_as_root(args)
+
+    Manager(args).run()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
