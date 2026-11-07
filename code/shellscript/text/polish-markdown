@@ -28,7 +28,7 @@ Border shortcuts (each only sets --border-style-* options):
 
 Tables, layout:
     --pad-table-columns   --wrap-table-cells   --rewrap-table-cells (--auto-undo, then wrap)   --wrap-links (--polish)
-    -s, --strategy {naive,weighted,nuanced,smart}   --beam-width N   --min-col-width N
+    -s, --strategy {naive,weighted,nuanced,smart}   --beam-width N   --split-penalty N   --min-col-width N
     --auto-undo         convert box tables back to Markdown before re-polishing them
     --double-equals-rows (preset)   a `|===|===|` row draws a double line
 
@@ -264,6 +264,7 @@ _LINK_RE = re.compile(r"!?\[[^\]\n]*\]\([^)\s]*\)")
 _WORD_RE = re.compile(rf"(?:{_LINK_RE.pattern}|[^ ])+")  # a link is one word, spaces in its text included
 _PLAIN_WORD_RE = re.compile(r"[^ ]+")
 _KEEP_LINKS = True  # set once by main(), from --wrap-links
+_SPLIT_PENALTY = 1.0  # set once by main(), from --split-penalty
 
 
 @lru_cache(maxsize=None)
@@ -590,14 +591,22 @@ def strategy_smart(cells, mins, sats, budget, beam_width=64):
     row_count = len(cells[0])
     cands = column_breakpoints_list(cells, mins, sats, budget)
 
-    # state: (used, widths_tuple, rowmaxes, height)
-    buckets = {0: [(0, (), [0] * row_count, 0)]}
+    P = _SPLIT_PENALTY
+    pen_cache: dict = {}
+
+    def pen(j, w):
+        if (j, w) not in pen_cache:
+            pen_cache[j, w] = _column_split_penalty(cells[j], w)
+        return pen_cache[j, w]
+
+    # state: (used, widths_tuple, rowmaxes, height, penalty)
+    buckets = {0: [(0, (), [0] * row_count, 0, 0.0)]}
     evaluated = 0
     for j in range(n):
         next_buckets: dict[int, list] = {}
         for used, states in buckets.items():
             for state in states:
-                u0, w0, rmx0, h0 = state
+                u0, w0, rmx0, h0, p0 = state
                 for w in cands[j]:
                     nu = u0 + w
                     if nu > budget:
@@ -605,20 +614,19 @@ def strategy_smart(cells, mins, sats, budget, beam_width=64):
                     rmx = [max(rmx0[r], lines(cells[j][r], w)) for r in range(row_count)]
                     h = sum(rmx)
                     evaluated += 1
-                    _insert(next_buckets, nu, (nu, w0 + (w,), rmx, h), beam_width)
+                    _insert(next_buckets, nu, (nu, w0 + (w,), rmx, h, p0 + pen(j, w)), beam_width, P)
         buckets = next_buckets
         if not buckets:
             return list(mins)
 
-    best = min(
-        (st for states in buckets.values() for st in states),
-        key=lambda st: (st[3], -st[0]),
-    )
+    finals = [st for states in buckets.values() for st in states]
+    h_min = min(st[3] for st in finals)  # from the same beam, so approximate
+    best = min((st for st in finals if st[3] <= h_min * 1.25), key=lambda st: (st[3] + P * st[4], st[4], -st[0]))
     widths = list(best[1])
     # distribute leftover width up to each column's saturated width
     rem = budget - sum(widths)
     while rem > 0:
-        cands_under = [j for j in range(n) if widths[j] < sats[j]]
+        cands_under = [j for j in range(n) if widths[j] < sats[j] and pen(j, widths[j] + 1) <= pen(j, widths[j])]
         if not cands_under:
             break
         j = min(cands_under, key=lambda j: widths[j])
@@ -627,20 +635,22 @@ def strategy_smart(cells, mins, sats, budget, beam_width=64):
     return widths
 
 
-def _insert(buckets: dict, key: int, state, beam_width: int):
+def _insert(buckets: dict, key: int, state, beam_width: int, P: float):
     lst = buckets.setdefault(key, [])
     for s in lst:
         if _dominates(s, state):
             return
     lst = [s for s in lst if not _dominates(state, s)]
     lst.append(state)
-    lst.sort(key=lambda s: (s[3], -s[0]))
+    lst.sort(key=lambda s: (s[3] + P * s[4], s[4], -s[0]))
     if len(lst) > beam_width:
         del lst[beam_width:]
     buckets[key] = lst
 
 
 def _dominates(a, b):
+    if a[4] > b[4]:
+        return False
     any_less = False
     for x, y in zip(a[2], b[2]):
         if x > y:
@@ -648,6 +658,29 @@ def _dominates(a, b):
         if x < y:
             any_less = True
     return any_less or a[3] <= b[3]
+
+
+def _column_split_penalty(column, w: int) -> float:
+    return sum(_word_split_cost(word, w) for cell in column for word in cell.split() if _width(word) > w)
+
+
+_NUMBER_RE = re.compile(r"^[~≈±+−-]?[$£€]?\d[\d,._:/–-]*%?$")
+
+
+@lru_cache(maxsize=None)
+def _word_split_cost(word: str, w: int) -> float:
+    """Cost of hard-breaking one word at width w: per extra piece, more when the shortest piece is short, double for
+    numbers."""
+    pieces = _wrap_cell(word, w)
+    if len(pieces) < 2:
+        return 0.0
+    shortest = min(len(_strip_markup(piece.rstrip("-"))) for piece in pieces)
+    f = 1.0 if shortest <= 3 else 0.5 if shortest <= 6 else 0.25
+    return (len(pieces) - 1) * f * (2 if _NUMBER_RE.match(_strip_markup(word)) else 1)
+
+
+def _strip_markup(s: str) -> str:
+    return s.translate({ord(c): None for c in "*_`"})
 
 
 STRATEGIES = {
@@ -1601,6 +1634,10 @@ def main(argv=None) -> int:
                         help="column-balancing strategy (default: smart)")
     layout.add_argument("--beam-width", type=int, default=64,
                         help="beam width for the smart search (default: 64)")
+    layout.add_argument("--split-penalty", type=float, default=1.0, metavar="N",
+                        help="how many lines a split word must save to be worth splitting: each extra piece costs N "
+                             "lines, less when its pieces are long, double for numbers; at most 25%% taller "
+                             "(0-3, default 1; 0 = only break ties; smart strategy)")
     layout.add_argument("--min-col-width", type=int, default=2,
                         help="minimum column width (default: 2)")
     layout.add_argument("--auto-undo", action=_BoolOp,
@@ -1686,6 +1723,8 @@ def main(argv=None) -> int:
 
     if args.beam_width < 1:
         parser.error("--beam-width must be >= 1")
+    if not 0 <= args.split_penalty <= 3:
+        parser.error("--split-penalty must be between 0 and 3")
     if args.min_col_width < 1:
         parser.error("--min-col-width must be >= 1")
 
@@ -1701,7 +1740,8 @@ def main(argv=None) -> int:
     unwrap = text_steps == {"unwrap"}  # wrapping joins the lines anyway
     auto_undo = tables if settings.auto_undo is None else settings.auto_undo
 
-    global _KEEP_LINKS
+    global _KEEP_LINKS, _SPLIT_PENALTY
+    _SPLIT_PENALTY = args.split_penalty
     _KEEP_LINKS = not (preset == "polish" if args.wrap_links is None else args.wrap_links)
     target = resolve_columns(args.columns)
     if args.file:
@@ -1815,7 +1855,7 @@ TEXT_EXAMPLES = [
 
 # Options that only tune a value, so passing them keeps the defaults (style_ops: --border-style-* and the shortcuts)
 TUNING_OPTIONS = {"file", "columns", "color", "color_tables", "wrap_links", "debug", "strategy", "beam_width",
-                  "min_col_width", "style_ops", "double_right_cols", "auto_double_bold_cols"}
+                  "split_penalty", "min_col_width", "style_ops", "double_right_cols", "auto_double_bold_cols"}
 
 HIGHLIGHTERS = ("bat", "pygmentize", "highlight")
 
