@@ -73,6 +73,9 @@ sampling_seconds = 1.0
 # manage anything while charging); false (default) keeps all criteria
 # active on AC too - useful for testing, and keeps the fan quiet while
 # plugged in.
+# You can also gate INDIVIDUAL rules: every [[temperature.step]],
+# [[shift_rule]] and [[burst_rule]] accepts its own ignore_on_ac = true,
+# meaning that rule sleeps while on AC while the rest stay active.
 ignore_on_ac = false
 
 # --- Logging (for later analysis) -------------------------------------------
@@ -88,6 +91,7 @@ logging = true
 
 [temperature]
 sensor = "auto"          # "auto", "coretemp", "sensors" or "none"
+# ignore_on_ac = false   # true: the whole temperature machine sleeps on AC
 
 # Sensor smoothing: the machine reacts to the MEDIAN of the last N samples'
 # hottest-core temperature, not to each instant.  1 = raw sensor.
@@ -103,6 +107,7 @@ min_dwell_seconds = 10
 # Hysteresis steps, hottest first: rising past enter_temp climbs by one
 # step per sample; falling below exit_temp (and staying there for
 # min_dwell_seconds) drops by one step.
+# Each step may also carry its own ignore_on_ac = true.
 [[temperature.step]]
 enter_temp = 50          # hot: limit to 900MHz
 exit_temp = 46
@@ -111,6 +116,7 @@ cap_mhz = 900
 [[temperature.step]]
 enter_temp = 54          # hotter: limit to 400MHz
 exit_temp = 48
+# ignore_on_ac = true    # e.g. never deep-cool while charging
 cap_mhz = 400
 
 # --- Shift rules: drop the cap when the machine is under-used ---------------
@@ -296,11 +302,14 @@ class Config:
     KNOWN_TOP = {"sampling_seconds", "ignore_on_ac", "logging", "log_path",
                  "temperature", "shift_rule", "burst_rule", "idle", "apply"}
     KNOWN = {
-        "temperature": {"sensor", "smoothing_samples", "min_dwell_seconds"},
-        "temperature.step": {"enabled", "enter_temp", "exit_temp", "cap_mhz"},
+        "temperature": {"sensor", "smoothing_samples", "min_dwell_seconds",
+                        "ignore_on_ac"},
+        "temperature.step": {"enabled", "enter_temp", "exit_temp", "cap_mhz",
+                             "ignore_on_ac"},
         "shift_rule": {"enabled", "avg_usage_below", "seconds", "cap_mhz",
-                       "exit_average", "over_seconds", "name"},
-        "burst_rule": {"enabled", "type", "value", "per_core", "seconds"},
+                       "exit_average", "over_seconds", "name", "ignore_on_ac"},
+        "burst_rule": {"enabled", "type", "value", "per_core", "seconds",
+                       "ignore_on_ac"},
         "idle": {"enabled", "seconds", "command"},
         "apply": {"enabled", "command"},
     }
@@ -342,6 +351,7 @@ class Config:
         if self.sensor_mode not in ("auto", "coretemp", "sensors", "none"):
             self.warnings.append(f"[temperature] sensor mode {self.sensor_mode!r} unknown; using auto")
             self.sensor_mode = "auto"
+        self.temp_ignore_on_ac = bool(temp.get("ignore_on_ac", False))
         self.temp_smooth = max(1, int(temp.get("smoothing_samples", 3)))
         self.temp_min_dwell = max(0.0, float(temp.get("min_dwell_seconds", 0.0)))
 
@@ -359,6 +369,7 @@ class Config:
                     "enter": float(step["enter_temp"]),
                     "exit": float(step["exit_temp"]),
                     "cap": int(step["cap_mhz"]),
+                    "ignore_on_ac": bool(step.get("ignore_on_ac", False)),
                 })
         # Escalation order: coolest enter first.
         temp_steps.sort(key=lambda s: (s["enter"], s["cap"]))
@@ -390,6 +401,7 @@ class Config:
                         f"the exit guard can never hold the cap")
                 shift_rules.append({
                     "name": str(rule.get("name", f"{rule['cap_mhz']}-rule")),
+                    "ignore_on_ac": bool(rule.get("ignore_on_ac", False)),
                     "avg_below": float(rule["avg_usage_below"]),
                     "seconds": float(rule["seconds"]),
                     "cap": int(rule["cap_mhz"]),
@@ -414,6 +426,7 @@ class Config:
             if rule.get("enabled", True):
                 burst_rules.append({
                     "type": rtype,
+                    "ignore_on_ac": bool(rule.get("ignore_on_ac", False)),
                     "value": float(rule.get("value", 0.0)),
                     "per_core": float(rule.get("per_core", 0.0)),
                     "seconds": float(rule.get("seconds", 2)),
@@ -795,10 +808,14 @@ class TempMachine:
 def eval_shift_rules(rules: list[dict], history: deque, now: float,
                      reset_t: float, idle_needed: bool,
                      idle_ms: int | None, idle_req_ms: float,
-                     sampling: float) -> list[dict]:
-    """Rules whose 120s-ish window has been quiet (and idle, if gated)."""
+                     sampling: float,
+                     skip_idx: set[int] = frozenset()) -> list[dict]:
+    """Rules whose 120s-ish window has been quiet (and idle, if gated).
+    skip_idx: rule indices currently inactive (e.g. ignore_on_ac)."""
     matches = []
-    for rule in rules:
+    for i, rule in enumerate(rules):
+        if i in skip_idx:
+            continue
         win = [s for s in history
                if now - rule["seconds"] <= s["t"] <= now and s["t"] > reset_t
                and s.get("agg") is not None]
@@ -940,9 +957,9 @@ class Manager:
         if not reloaded:
             return
         self.temps.set_mode(self.cfg.sensor_mode)
-        if self.temp_machine.steps_key != self.cfg.temp_steps_key:
-            self.temp_machine = TempMachine(self.cfg.temp_steps)
-            self.vprint("temperature steps changed: temp state reset to boost")
+        # Armed states rebuild with the new rule objects; the temperature
+        # machine is (re)built by decide() whenever its active step
+        # composition changes (AC state and/or newly loaded config).
         self.armed.clear()   # rule objects were rebuilt
         self.idle.set_command(self.cfg.idle_command if self.cfg.idle_enabled else None)
         self.idle_logger.set_command("xprintidle")
@@ -1017,6 +1034,25 @@ class Manager:
             self.last_reasons = ["on AC power: managing disabled (config)"]
             return None, "on_ac", temp_state, None
 
+        # Per-criterion/per-rule AC gating: anything flagged ignore_on_ac
+        # sleeps while ON AC (ac is None when there is no battery info -
+        # that counts as active).  The temperature machine only escalates
+        # through steps active for the current plug state, and is rebuilt
+        # whenever that composition changes (plug/unplug, config reload) -
+        # it re-reaches the right depth within a sample or two.
+        skip_rules: set[int] = {
+            i for i, r in enumerate(self.cfg.shift_rules)
+            if ac and r["ignore_on_ac"]}
+        active_temp_steps = [
+            s for s in self.cfg.temp_steps
+            if not (ac and (s["ignore_on_ac"] or self.cfg.temp_ignore_on_ac))]
+        temp_key = tuple((s["enter"], s["exit"], s["cap"])
+                         for s in active_temp_steps)
+        if temp_key != self.temp_machine.steps_key:
+            self.temp_machine = TempMachine(active_temp_steps)
+            self.vprint("active temperature steps changed (AC state/config); "
+                        "temp state reset")
+
         # Sensor smoothing: median of the last N samples' hottest core,
         # so one blip - hot or cool - cannot flap the state machine.
         # (History already includes the current sample.)
@@ -1051,7 +1087,9 @@ class Manager:
         ncpu = self.usage.ncpu
 
         # -- burst rules -------------------------------------------------
-        bursts = eval_burst_rules(self.cfg.burst_rules, self.history, now, ncpu)
+        burst_rules_active = [b for b in self.cfg.burst_rules
+                              if not (ac and b["ignore_on_ac"])]
+        bursts = eval_burst_rules(burst_rules_active, self.history, now, ncpu)
         if bursts:
             self.reset_t = now
             names = []
@@ -1089,10 +1127,22 @@ class Manager:
         else:
             entry = eval_shift_rules(
                 self.cfg.shift_rules, self.history, now, self.reset_t,
-                self.cfg.idle_enabled, idle_ms, idle_req_ms, self.cfg.sampling)
+                self.cfg.idle_enabled, idle_ms, idle_req_ms, self.cfg.sampling,
+                skip_idx=skip_rules)
             entry_idx = {i for i, rr in enumerate(self.cfg.shift_rules)
                          if any(m is rr for m in entry)}
             for i, r in enumerate(self.cfg.shift_rules):
+                if i in skip_rules:
+                    # ignore_on_ac: this rule sleeps while on AC; if it was
+                    # holding a cap from before, lift it with an explanation.
+                    if i in self.armed:
+                        self.armed.discard(i)
+                        lift_texts.append(
+                            f"on AC power: {r['name']} disabled")
+                        self.jsonlog({"typ": "shift", "t": round(now, 3),
+                                      "event": "disarmed", "rule": i,
+                                      "cap": r["cap"]})
+                    continue
                 if i in self.armed and r["exit_average"] is None:
                     # No exit guard configured: legacy semantics - the cap
                     # holds only while the full quiet window still matches.
