@@ -120,6 +120,7 @@ cap_mhz = 400
 # so the usage must be low again for another full `seconds` to re-clip.
 [[shift_rule]]
 enabled = true
+name = "idle rule"
 avg_usage_below = 10.0   # percent
 seconds = 120
 # While limiting, the cap HOLDS until usage stays above exit_average for
@@ -132,6 +133,7 @@ cap_mhz = 400
 
 [[shift_rule]]
 enabled = true
+name = "light-use rule"
 avg_usage_below = 20.0
 seconds = 120
 exit_average = 40.0      # sticky beats twitchy
@@ -216,6 +218,17 @@ def median(vals: list) -> float:
     return statistics.median(vals)
 
 
+def state_name(cap: int | None, src: str | None) -> str:
+    """Name of the current limiting state: 'boost', or who owns the cap
+    and its tier, e.g. 'temp-900', 'usage-400', 'ac'."""
+    if cap is None:
+        return "ac" if src == "on_ac" else "boost"
+    fam = (src or "").split(":")[0]
+    if fam not in ("temp", "usage"):
+        fam = "cap"
+    return f"{fam}-{cap}"
+
+
 def home_of_current_user() -> str:
     """Home directory of the user we are running for.
 
@@ -286,7 +299,7 @@ class Config:
         "temperature": {"sensor", "smoothing_samples", "min_dwell_seconds"},
         "temperature.step": {"enabled", "enter_temp", "exit_temp", "cap_mhz"},
         "shift_rule": {"enabled", "avg_usage_below", "seconds", "cap_mhz",
-                       "exit_average", "over_seconds"},
+                       "exit_average", "over_seconds", "name"},
         "burst_rule": {"enabled", "type", "value", "per_core", "seconds"},
         "idle": {"enabled", "seconds", "command"},
         "apply": {"enabled", "command"},
@@ -376,6 +389,7 @@ class Config:
                         f"avg_usage_below {float(rule['avg_usage_below']):g}: "
                         f"the exit guard can never hold the cap")
                 shift_rules.append({
+                    "name": str(rule.get("name", f"{rule['cap_mhz']}-rule")),
                     "avg_below": float(rule["avg_usage_below"]),
                     "seconds": float(rule["seconds"]),
                     "cap": int(rule["cap_mhz"]),
@@ -867,6 +881,8 @@ class Manager:
         self.idle_active_prev = False
         self.prev_usage_limiting = False
         self.armed: set[int] = set()   # armed shift-rule indices
+        self.prev_state_name = "boost"
+        self.last_reasons: list[str] = []
 
         self._logf = None
         self._log_path_open = None
@@ -956,7 +972,14 @@ class Manager:
         fmin = min(freqs) if freqs else None
         prev_txt = "boost" if prev is None or prev is self._applied_marker else fmt_freq_mhz(prev)
         new_txt = "boost" if cap is None else fmt_freq_mhz(cap)
-        msg = f"Cap: {prev_txt} -> {new_txt} ({src or 'startup'})"
+        msg = f"Cap: {prev_txt} -> {new_txt}"
+        if extra and extra.get("prev_state") and extra.get("state"):
+            msg += f" [{extra['prev_state']} -> {extra['state']}]"
+        reasons = (extra or {}).get("reasons") or []
+        if reasons:
+            msg += ": " + "; ".join(reasons)
+        else:
+            msg += f" ({src or 'startup'})"
         if fmin is not None:
             msg += f" [current min freq {fmt_freq_mhz(fmin)}]"
         print(f"{log_time(time.time())} {msg}", flush=True)
@@ -967,25 +990,32 @@ class Manager:
             ev.update(extra)
         self.jsonlog(ev)
 
-    def over_exit(self, rule: dict, now: float) -> bool:
-        """True when the average of the last `over_seconds` of samples is
-        above the rule's exit_average: sustained work, not a blip."""
+    def over_exit(self, rule: dict, now: float) -> float | None:
+        """Recent average over the rule's exit window when it is above the
+        rule's exit_average (sustained work, not a blip); None otherwise."""
         vals = [s["agg"] for s in self.history
                 if s.get("agg") is not None
                 and now - rule.get("over_seconds", 3.0) <= s["t"] <= now]
         if len(vals) < 2:
-            return False
-        return sum(vals) / len(vals) >= rule["exit_average"]
+            return None
+        avg = sum(vals) / len(vals)
+        return avg if avg >= rule["exit_average"] else None
 
     # ------------------------------------------------------------------
     def decide(self, now: float, tmax: int | None, idle_ms: int | None,
                ac: bool | None):
-        """The heart: propose caps from every criterion, pick the lowest."""
+        """The heart: propose caps from every criterion, pick the lowest,
+        and assemble an English reason for everything that mattered."""
         temp_state = self.temp_machine.name()
+        lift_texts: list[str] = []     # what ended (or cleared) a limit
+        hold_texts: list[str] = []     # what is still keeping a limit
+        arm_texts: list[str] = []      # what just armed
+        fresh: set[int] = set()        # rules armed in this very call
         if self.cfg.ignore_on_ac and ac:
             # Old shell-script behaviour: on AC power, manage nothing.
             # The temp machine is left untouched (it resumes when off AC).
-            return None, "on_ac", temp_state
+            self.last_reasons = ["on AC power: managing disabled (config)"]
+            return None, "on_ac", temp_state, None
 
         # Sensor smoothing: median of the last N samples' hottest core,
         # so one blip - hot or cool - cannot flap the state machine.
@@ -997,10 +1027,26 @@ class Manager:
             if vals:
                 smooth_temp = int(median(vals))
 
+        prev_idx = self.temp_machine.state_idx
         prev_temp_state = self.temp_machine.name()
         temp_cap = self.temp_machine.update(smooth_temp, now,
                                             self.cfg.temp_min_dwell)
         temp_state = self.temp_machine.name()
+
+        # English reason for any temperature state change.
+        temp_reason = ""
+        if self.temp_machine.state_idx != prev_idx:
+            steps = self.cfg.temp_steps
+            new_idx = self.temp_machine.state_idx
+            if new_idx is None:
+                temp_reason = (f"recovered: cores under "
+                               f"{steps[prev_idx]['exit']:g}°C for "
+                               f"{self.cfg.temp_min_dwell:g}s")
+            else:
+                verb = ("cooling further" if prev_idx is not None
+                        else "calming")
+                temp_reason = (f"{verb}: cores {smooth_temp:g}°C > "
+                               f"{steps[new_idx]['enter']:g}°C")
 
         ncpu = self.usage.ncpu
 
@@ -1017,6 +1063,8 @@ class Manager:
                 names.append(f"{b['type']}:{thr}")
             self.vprint(f"burst! ({', '.join(names)}): usage-limiting cleared")
             self.jsonlog({"typ": "burst", "t": round(now, 3), "rules": names})
+            lift_texts.append(
+                f"burst ({', '.join(names)}): all usage caps lifted")
 
         # -- idle gate: wake on user activity -----------------------------
         idle_req_ms = self.cfg.idle_seconds * 1000
@@ -1027,6 +1075,7 @@ class Manager:
             self.armed.clear()
             self.vprint("wake! user stopped being idle: usage-limiting cleared")
             self.jsonlog({"typ": "wake", "t": round(now, 3)})
+            lift_texts.append("user stopped being idle: caps lifted")
         self.idle_active_prev = idle_now
 
         # -- shift rules ---------------------------------------------------
@@ -1053,7 +1102,8 @@ class Manager:
                     else:
                         self.armed.discard(i)
                 elif i in self.armed:
-                    if self.over_exit(r, now):
+                    avg = self.over_exit(r, now)
+                    if avg is not None:
                         self.armed.discard(i)
                         self.reset_t = now   # re-entry needs a full window
                         self.vprint(f"usage cap lifted: avg over last "
@@ -1062,16 +1112,50 @@ class Manager:
                         self.jsonlog({"typ": "shift", "t": round(now, 3),
                                       "event": "disarmed", "rule": i,
                                       "cap": r["cap"]})
+                        lift_texts.append(
+                            f"{r['name']} lifted: {r['over_seconds']:g}s avg "
+                            f"{avg:.1f}% >= exit {r['exit_average']:g}%")
                 if i in self.armed and r["exit_average"] is not None:
                     usage_cap = (r["cap"] if usage_cap is None
                                  else min(usage_cap, r["cap"]))
                 elif i not in self.armed and i in entry_idx:
                     self.armed.add(i)
+                    fresh.add(i)
                     self.jsonlog({"typ": "shift", "t": round(now, 3),
                                   "event": "armed", "rule": i,
                                   "cap": r["cap"]})
                     usage_cap = (r["cap"] if usage_cap is None
                                  else min(usage_cap, r["cap"]))
+                    win = [s["agg"] for s in self.history
+                           if s.get("agg") is not None
+                           and now - r["seconds"] <= s["t"] <= now]
+                    if win:
+                        arm_texts.append(
+                            f"{r['name']} armed: {r['seconds']:.0f}s avg "
+                            f"{sum(win)/len(win):.1f}% < "
+                            f"{r['avg_below']:g}%")
+
+            # Why the still-armed rules are holding their caps right now.
+            for i in self.armed:
+                if i in fresh:
+                    continue   # the "armed:" line already covers these
+                r = self.cfg.shift_rules[i]
+                win = [s["agg"] for s in self.history
+                       if s.get("agg") is not None
+                       and now - r["seconds"] <= s["t"] <= now]
+                if not win:
+                    continue
+                avg = sum(win) / len(win)
+                if r["exit_average"] is not None:
+                    hold_texts.append(
+                        f"{r['name']} holds: {r['seconds']:.0f}s avg "
+                        f"{avg:.1f}% < {r['avg_below']:g}% (exit needs "
+                        f"{r['over_seconds']:g}s avg >= "
+                        f"{r['exit_average']:g}%)")
+                else:
+                    hold_texts.append(
+                        f"{r['name']} holds: {r['seconds']:.0f}s avg "
+                        f"{avg:.1f}% < {r['avg_below']:g}%")
 
         # -- combine: whichever is lower trumps ----------------------------
         proposals: list[tuple[str | None, int | None]] = []
@@ -1079,16 +1163,17 @@ class Manager:
             proposals.append((f"temp:{temp_state}", temp_cap))
         if usage_cap is not None:
             proposals.append(("usage", usage_cap))
+        self.last_reasons = [t for t in (temp_reason, *lift_texts,
+                                         *arm_texts) if t] + hold_texts
         if not proposals:
             # Landing in boost: say WHY we left whatever limited us last.
             reason = "boost"
             if prev_temp_state != "boost" and temp_state == "boost":
                 reason = f"temp-recovered ({smooth_temp:g}C)"
-            elif self.prev_usage_limiting:
+            elif self.prev_usage_limiting and not lift_texts:
                 reason = "usage-cleared"
             self.prev_usage_limiting = False
             return None, reason, temp_state, smooth_temp
-            return None, reason, temp_state
         src, cap = min(proposals, key=lambda p: p[1] if p[1] is not None else 1 << 30)
         self.prev_usage_limiting = (src == "usage")
         return cap, src, temp_state, smooth_temp
@@ -1101,7 +1186,7 @@ class Manager:
               f"max freq {fmt_freq_mhz(self.max_freq)}", flush=True)
         if cfg.logging:
             print(f"{PROG}: logging to {cfg.log_path}", flush=True)
-        if cfg.logging:
+        if self.watch:
             print(f"{PROG}: watching {self.cfg_path} for changes (-w)", flush=True)
         status_note = "ctrl-c to stop"
         print(f"{PROG}: {status_note}", flush=True)
@@ -1137,13 +1222,19 @@ class Manager:
             cap, src, temp_state, smooth_temp = self.decide(
                 rec_t, sample["tmax"], idle_ms, ac)
             src_logged = src if src else "boost"
+            new_state = state_name(cap, src_logged)
             sample["cap"] = cap
             sample["src"] = src_logged
+            sample["state"] = new_state
             sample["st"] = temp_state
             self.jsonlog({"typ": "sample", **sample})
 
             self.apply_cap(cap, src or None,
-                           {"temp": smooth_temp, "st": temp_state})
+                           {"temp": smooth_temp, "st": temp_state,
+                            "state": new_state,
+                            "prev_state": self.prev_state_name,
+                            "reasons": self.last_reasons})
+            self.prev_state_name = new_state
 
             tick += 1
             if self.verbose >= 2 or (self.verbose >= 1 and tick % 15 == 0):
