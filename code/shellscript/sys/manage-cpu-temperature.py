@@ -118,7 +118,7 @@ cap_mhz = 900
 name = "cool"
 enter_temp = 54          # hotter: limit to 400MHz
 exit_temp = 48
-# ignore_on_ac = true    # e.g. never deep-cool while charging
+# ignore_on_ac = true    # e.g. never deep-cool while the charger is plugged in
 cap_mhz = 400
 
 # --- Shift rules: drop the cap when the machine is under-used ---------------
@@ -682,24 +682,42 @@ class FanReader:
 
 
 def on_ac_power() -> bool | None:
-    """True/False from the battery status; None when no batteries exist."""
+    """(True when mains power is connected, False on battery, None unknown.
+
+    Charging is NOT the test: with a battery charge limit (e.g. holding a
+    laptop at 60%) the battery reports 'Not charging' while plugged in.
+    So: any non-battery power supply that is ONLINE counts as mains;
+    a battery reporting Charging/Full is a fallback for kernels that do
+    not expose `online`."""
+    mains = False
     seen_battery = False
     try:
         entries = sorted(Path("/sys/class/power_supply").glob("*"))
     except OSError:
         return None
     for d in entries:
-        status = d / "status"
-        if not status.is_file():
-            continue
         try:
-            val = status.read_text().strip().upper()
+            typ = (d / "type").read_text().strip().lower() if (d / "type").exists() else ""
         except OSError:
             continue
-        if val.startswith(("CHARGING", "FULL")):
-            return True
-        if val == "DISCHARGING":
-            seen_battery = True
+        if typ == "battery":
+            try:
+                status = (d / "status").read_text().strip().upper()
+            except OSError:
+                continue
+            if status.startswith(("CHARGING", "FULL")):
+                mains = True
+            elif status == "DISCHARGING":
+                seen_battery = True
+            continue
+        online = d / "online"
+        try:
+            if online.exists() and int(online.read_text().strip()) == 1:
+                mains = True
+        except (OSError, ValueError):
+            continue
+    if mains:
+        return True
     return False if seen_battery else None
 
 
