@@ -109,11 +109,13 @@ min_dwell_seconds = 10
 # min_dwell_seconds) drops by one step.
 # Each step may also carry its own ignore_on_ac = true.
 [[temperature.step]]
+name = "calm"
 enter_temp = 50          # hot: limit to 900MHz
 exit_temp = 46
 cap_mhz = 900
 
 [[temperature.step]]
+name = "cool"
 enter_temp = 54          # hotter: limit to 400MHz
 exit_temp = 48
 # ignore_on_ac = true    # e.g. never deep-cool while charging
@@ -126,7 +128,7 @@ cap_mhz = 400
 # so the usage must be low again for another full `seconds` to re-clip.
 [[shift_rule]]
 enabled = true
-name = "idle rule"
+name = "cpu-idle"
 avg_usage_below = 10.0   # percent
 seconds = 120
 # While limiting, the cap HOLDS until usage stays above exit_average for
@@ -139,7 +141,7 @@ cap_mhz = 400
 
 [[shift_rule]]
 enabled = true
-name = "light-use rule"
+name = "cpu-light"
 avg_usage_below = 20.0
 seconds = 120
 exit_average = 40.0      # sticky beats twitchy
@@ -225,14 +227,17 @@ def median(vals: list) -> float:
 
 
 def state_name(cap: int | None, src: str | None) -> str:
-    """Name of the current limiting state: 'boost', or who owns the cap
-    and its tier, e.g. 'temp-900', 'usage-400', 'ac'."""
+    """Name of the current limiting state: 'boost', or the owner of the
+    cap plus its tier: 'temp-calm'/'temp-cool' (temperature steps are
+    named), 'usage-400'/'usage-900', 'ac'."""
     if cap is None:
         return "ac" if src == "on_ac" else "boost"
-    fam = (src or "").split(":")[0]
-    if fam not in ("temp", "usage"):
-        fam = "cap"
-    return f"{fam}-{cap}"
+    fam, _, val = (src or "").partition(":")
+    if fam == "temp" and val:
+        return f"temp-{val}"
+    if fam == "usage":
+        return f"usage-{cap}"
+    return f"cap-{cap}"
 
 
 def home_of_current_user() -> str:
@@ -305,7 +310,7 @@ class Config:
         "temperature": {"sensor", "smoothing_samples", "min_dwell_seconds",
                         "ignore_on_ac"},
         "temperature.step": {"enabled", "enter_temp", "exit_temp", "cap_mhz",
-                             "ignore_on_ac"},
+                             "ignore_on_ac", "name"},
         "shift_rule": {"enabled", "avg_usage_below", "seconds", "cap_mhz",
                        "exit_average", "over_seconds", "name", "ignore_on_ac"},
         "burst_rule": {"enabled", "type", "value", "per_core", "seconds",
@@ -366,6 +371,7 @@ class Config:
                 continue
             if step.get("enabled", True):
                 temp_steps.append({
+                    "name": (str(step["name"]) if "name" in step else None),
                     "enter": float(step["enter_temp"]),
                     "exit": float(step["exit_temp"]),
                     "cap": int(step["cap_mhz"]),
@@ -400,7 +406,7 @@ class Config:
                         f"avg_usage_below {float(rule['avg_usage_below']):g}: "
                         f"the exit guard can never hold the cap")
                 shift_rules.append({
-                    "name": str(rule.get("name", f"{rule['cap_mhz']}-rule")),
+                    "name": str(rule.get("name", f"{rule['cap_mhz']}MHz")),
                     "ignore_on_ac": bool(rule.get("ignore_on_ac", False)),
                     "avg_below": float(rule["avg_usage_below"]),
                     "seconds": float(rule["seconds"]),
@@ -755,21 +761,27 @@ class TempMachine:
     Steps are ordered coolest-enter first.  Rising past a hotter step's
     enter_temp climbs one level per sample; dropping below the current
     step's exit_temp descends one level.  State None == boost.
+    Each step may carry a `name` ('calm', 'cool', ...); if absent,
+    'calm'/'cool' are applied by position.
     """
 
-    NAMES = {None: "boost"}
+    DEFAULT_STEP_NAMES = ("calm", "cool")
 
     def __init__(self, steps: list[dict]):
         self.steps = steps
         self.state_idx: int | None = None
-        self.steps_key = tuple(sorted((s["enter"], s["exit"], s["cap"])
+        self.steps_key = tuple(sorted((s["enter"], s["exit"], s["cap"],
+                                       s.get("name") or "")
                                       for s in steps))
         self.recovery_since: float | None = None
+        self.names = {None: "boost"}
         for i, s in enumerate(steps):
-            self.NAMES.setdefault(i, f"calm{i}" if len(steps) > 2 else "calm")
+            default = (self.DEFAULT_STEP_NAMES[i] if i < len(self.DEFAULT_STEP_NAMES)
+                       else f"calm{i}")
+            self.names[i] = s.get("name") or default
 
     def name(self) -> str:
-        return self.NAMES[self.state_idx]
+        return self.names[self.state_idx]
 
     def update(self, temp: int | None, now: float = 0.0,
                min_dwell: float = 0.0) -> int | None:
@@ -1046,7 +1058,7 @@ class Manager:
         active_temp_steps = [
             s for s in self.cfg.temp_steps
             if not (ac and (s["ignore_on_ac"] or self.cfg.temp_ignore_on_ac))]
-        temp_key = tuple((s["enter"], s["exit"], s["cap"])
+        temp_key = tuple((s["enter"], s["exit"], s["cap"], s.get("name") or "")
                          for s in active_temp_steps)
         if temp_key != self.temp_machine.steps_key:
             self.temp_machine = TempMachine(active_temp_steps)
@@ -1376,12 +1388,14 @@ def print_cores(cfg_path: Path):
         try:
             cfg = Config(cfg_path)
             print(f"Configured criteria (from {cfg_path}):")
-            for r in cfg.shift_rules:
-                print(f"  shift: avg usage < {r['avg_below']:g}% for {r['seconds']:.0f}s"
-                      f" -> cap {fmt_freq_mhz(r['cap'])}")
             for s in cfg.temp_steps:
-                print(f"  temp:  > {s['enter']:.0f}°C (back below {s['exit']:.0f}°C)"
+                print(f"  temp {s.get('name', '?')}: > {s['enter']:.0f}°C "
+                      f"(back below {s['exit']:.0f}°C)"
                       f" -> cap {fmt_freq_mhz(s['cap'])}")
+            for r in cfg.shift_rules:
+                print(f"  shift {r['name']}: avg usage < {r['avg_below']:g}% "
+                      f"for {r['seconds']:.0f}s"
+                      f" -> cap {fmt_freq_mhz(r['cap'])}")
             for b in cfg.burst_rules:
                 thr = (f"{b['value']:g}%" if "value" in b and b["value"]
                        else f"{b['per_core']:g}/ncores")
