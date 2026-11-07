@@ -123,12 +123,18 @@ cap_mhz = 400
 enabled = true
 avg_usage_below = 10.0   # percent
 seconds = 120
+# While limiting, the cap HOLDS until usage stays above exit_average for
+# over_seconds (sustained work, not a 1s blip), or a burst rule fires.
+exit_average = 18.0
+over_seconds = 3
 cap_mhz = 400
 
 [[shift_rule]]
 enabled = true
 avg_usage_below = 20.0
 seconds = 120
+exit_average = 22.0      # below the 25% burst floor, so 20-24% load can
+over_seconds = 3         #   still lift the cap without waiting for a burst
 cap_mhz = 900
 
 # Identical-shaped rules can be added freely, e.g. a 2GHz mid tier:
@@ -141,12 +147,16 @@ cap_mhz = 900
 # Burst rules only exit usage-based limiting; the temperature machine
 # still applies if the chip is hot.
 # type = "aggregate_above":  average combined usage over `seconds` > value
-# type = "busiest_core_above":  any single core over value in any sample
-#   (robust against the scheduler moving a pegged thread between cores)
+# type = "busiest_core_above":  every sample in the window has its busiest
+#   core over value (sustained pegging, regardless of which core the
+#   scheduler moved work to).  One busy blip is NOT a burst.
+# Keep these thresholds well above ambient background load: they fire
+# constantly otherwise, yanking you back to full speed all day.  Tune
+# against the JSONL log (count "burst" events).
 [[burst_rule]]
 enabled = true
 type = "aggregate_above"
-value = 25.0
+value = 40.0             # was 25 - fired on every browser blip
 seconds = 2
 
 [[burst_rule]]
@@ -255,7 +265,8 @@ class Config:
     KNOWN = {
         "temperature": {"sensor", "smoothing_samples", "min_dwell_seconds"},
         "temperature.step": {"enabled", "enter_temp", "exit_temp", "cap_mhz"},
-        "shift_rule": {"enabled", "avg_usage_below", "seconds", "cap_mhz"},
+        "shift_rule": {"enabled", "avg_usage_below", "seconds", "cap_mhz",
+                       "exit_average", "over_seconds"},
         "burst_rule": {"enabled", "type", "value", "per_core", "seconds"},
         "idle": {"enabled", "seconds", "command"},
         "apply": {"enabled", "command"},
@@ -338,10 +349,18 @@ class Config:
                 self.warnings.append(f"[[shift_rule]] missing {sorted(missing)}; rule ignored")
                 continue
             if rule.get("enabled", True):
+                ea = rule.get("exit_average")
+                if ea is not None and float(ea) <= float(rule["avg_usage_below"]):
+                    self.warnings.append(
+                        f"[[shift_rule]] exit_average {float(ea):g} <= "
+                        f"avg_usage_below {float(rule['avg_usage_below']):g}: "
+                        f"the exit guard can never hold the cap")
                 shift_rules.append({
                     "avg_below": float(rule["avg_usage_below"]),
                     "seconds": float(rule["seconds"]),
                     "cap": int(rule["cap_mhz"]),
+                    "exit_average": (float(ea) if ea is not None else None),
+                    "over_seconds": float(rule.get("over_seconds", 3.0)),
                 })
         self.shift_rules = shift_rules
 
@@ -781,8 +800,13 @@ def eval_burst_rules(rules: list[dict], history: deque, now: float,
             if avg > thr:
                 matches.append(rule)
         else:  # busiest_core_above
-            if any((s.get("busiest") is not None and s["busiest"] >= rule["value"])
-                   for s in win):
+            # Require the busiest core to be above the value across the
+            # WHOLE window: work has to be pegging cores for the full
+            # `seconds`, no matter which core - a single 1s blip does not
+            # count as a burst.
+            busy = [s.get("busiest") for s in win
+                    if s.get("busiest") is not None]
+            if len(busy) >= 2 and all(v >= rule["value"] for v in busy):
                 matches.append(rule)
     return matches
 
@@ -820,6 +844,7 @@ class Manager:
         self.reset_t = 0.0   # samples older than this cannot arm shift rules
         self.idle_active_prev = False
         self.prev_usage_limiting = False
+        self.armed: set[int] = set()   # armed shift-rule indices
 
         self._logf = None
         self._log_path_open = None
@@ -880,6 +905,7 @@ class Manager:
         if self.temp_machine.steps_key != self.cfg.temp_steps_key:
             self.temp_machine = TempMachine(self.cfg.temp_steps)
             self.vprint("temperature steps changed: temp state reset to boost")
+        self.armed.clear()   # rule objects were rebuilt
         self.idle.set_command(self.cfg.idle_command if self.cfg.idle_enabled else None)
         self.idle_logger.set_command("xprintidle")
 
@@ -918,6 +944,16 @@ class Manager:
         if extra:
             ev.update(extra)
         self.jsonlog(ev)
+
+    def over_exit(self, rule: dict, now: float) -> bool:
+        """True when the average of the last `over_seconds` of samples is
+        above the rule's exit_average: sustained work, not a blip."""
+        vals = [s["agg"] for s in self.history
+                if s.get("agg") is not None
+                and now - rule.get("over_seconds", 3.0) <= s["t"] <= now]
+        if len(vals) < 2:
+            return False
+        return sum(vals) / len(vals) >= rule["exit_average"]
 
     # ------------------------------------------------------------------
     def decide(self, now: float, tmax: int | None, idle_ms: int | None,
@@ -966,17 +1002,54 @@ class Manager:
                     and idle_ms >= idle_req_ms)
         if self.cfg.idle_enabled and self.idle_active_prev and not idle_now:
             self.reset_t = now
+            self.armed.clear()
             self.vprint("wake! user stopped being idle: usage-limiting cleared")
             self.jsonlog({"typ": "wake", "t": round(now, 3)})
         self.idle_active_prev = idle_now
 
         # -- shift rules ---------------------------------------------------
+        # Each rule holds a small state: once it arms, it keeps proposing
+        # its cap until a burst, a user wake, or SUSTAINED usage above its
+        # exit_average un-arms it.  A single busy blip can neither start
+        # nor end a limitation, which is what killed the flip-flopping.
         usage_cap: int | None = None
-        usage_matches = eval_shift_rules(
-            self.cfg.shift_rules, self.history, now, self.reset_t,
-            self.cfg.idle_enabled, idle_ms, idle_req_ms, self.cfg.sampling)
-        if usage_matches:
-            usage_cap = min(r["cap"] for r in usage_matches)
+        if bursts:
+            self.armed.clear()   # a burst lifts usage-based limiting
+        else:
+            entry = eval_shift_rules(
+                self.cfg.shift_rules, self.history, now, self.reset_t,
+                self.cfg.idle_enabled, idle_ms, idle_req_ms, self.cfg.sampling)
+            entry_idx = {i for i, rr in enumerate(self.cfg.shift_rules)
+                         if any(m is rr for m in entry)}
+            for i, r in enumerate(self.cfg.shift_rules):
+                if i in self.armed and r["exit_average"] is None:
+                    # No exit guard configured: legacy semantics - the cap
+                    # holds only while the full quiet window still matches.
+                    if i in entry_idx:
+                        usage_cap = (r["cap"] if usage_cap is None
+                                     else min(usage_cap, r["cap"]))
+                    else:
+                        self.armed.discard(i)
+                elif i in self.armed:
+                    if self.over_exit(r, now):
+                        self.armed.discard(i)
+                        self.reset_t = now   # re-entry needs a full window
+                        self.vprint(f"usage cap lifted: avg over last "
+                                    f"{r['over_seconds']:g}s >= "
+                                    f"{r['exit_average']:g}%")
+                        self.jsonlog({"typ": "shift", "t": round(now, 3),
+                                      "event": "disarmed", "rule": i,
+                                      "cap": r["cap"]})
+                if i in self.armed and r["exit_average"] is not None:
+                    usage_cap = (r["cap"] if usage_cap is None
+                                 else min(usage_cap, r["cap"]))
+                elif i not in self.armed and i in entry_idx:
+                    self.armed.add(i)
+                    self.jsonlog({"typ": "shift", "t": round(now, 3),
+                                  "event": "armed", "rule": i,
+                                  "cap": r["cap"]})
+                    usage_cap = (r["cap"] if usage_cap is None
+                                 else min(usage_cap, r["cap"]))
 
         # -- combine: whichever is lower trumps ----------------------------
         proposals: list[tuple[str | None, int | None]] = []
