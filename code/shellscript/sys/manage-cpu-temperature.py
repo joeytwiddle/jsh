@@ -32,6 +32,7 @@ import re
 import shlex
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import time
@@ -87,6 +88,18 @@ logging = true
 
 [temperature]
 sensor = "auto"          # "auto", "coretemp", "sensors" or "none"
+
+# Sensor smoothing: the machine reacts to the MEDIAN of the last N samples'
+# hottest-core temperature, not to each instant.  A single 1s heat spike
+# (or one cool blip) then cannot flip the state; sustained heat still
+# limits within a few seconds.  1 = raw sensor.
+smoothing_samples = 3
+
+# Minimum seconds to hold a limiting state before stepping back down
+# (recovery debounce - useful on machines whose sensors react instantly to
+# the cap change, like this one).  0 = off.  A DEEPER escalation (e.g.
+# calm -> cool) is never delayed by this, so safety is unaffected.
+min_dwell_seconds = 0
 
 # Hysteresis steps, hottest first: rising past enter_temp climbs by one
 # step per sample; falling below exit_temp drops by one step.  This keeps
@@ -188,6 +201,10 @@ def fmt_freq_mhz(mhz: int) -> str:
     return f"{mhz}MHz"
 
 
+def median(vals: list) -> float:
+    return statistics.median(vals)
+
+
 def home_of_current_user() -> str:
     """Home directory of the user we are running for.
 
@@ -236,7 +253,7 @@ class Config:
     KNOWN_TOP = {"sampling_seconds", "ignore_on_ac", "logging", "log_path",
                  "temperature", "shift_rule", "burst_rule", "idle", "apply"}
     KNOWN = {
-        "temperature": {"sensor"},
+        "temperature": {"sensor", "smoothing_samples", "min_dwell_seconds"},
         "temperature.step": {"enabled", "enter_temp", "exit_temp", "cap_mhz"},
         "shift_rule": {"enabled", "avg_usage_below", "seconds", "cap_mhz"},
         "burst_rule": {"enabled", "type", "value", "per_core", "seconds"},
@@ -281,6 +298,8 @@ class Config:
         if self.sensor_mode not in ("auto", "coretemp", "sensors", "none"):
             self.warnings.append(f"[temperature] sensor mode {self.sensor_mode!r} unknown; using auto")
             self.sensor_mode = "auto"
+        self.temp_smooth = max(1, int(temp.get("smoothing_samples", 3)))
+        self.temp_min_dwell = max(0.0, float(temp.get("min_dwell_seconds", 0.0)))
 
         temp_steps = []
         for step in temp.get("step", []):
@@ -299,6 +318,12 @@ class Config:
                 })
         # Escalation order: coolest enter first.
         temp_steps.sort(key=lambda s: (s["enter"], s["cap"]))
+        for s in temp_steps:
+            if s["exit"] > s["enter"]:
+                self.warnings.append(
+                    f"[[temperature.step]] enter {s['enter']:g} < exit "
+                    f"{s['exit']:g}: this state can never engage in a "
+                    f"meaningful way (did you mean swap them?)")
         self.temp_steps = temp_steps
         self.temp_steps_key = tuple(sorted((s["enter"], s["exit"], s["cap"]) for s in temp_steps))
 
@@ -673,26 +698,42 @@ class TempMachine:
         self.state_idx: int | None = None
         self.steps_key = tuple(sorted((s["enter"], s["exit"], s["cap"])
                                       for s in steps))
+        self.last_change_t: float | None = None
         for i, s in enumerate(steps):
             self.NAMES.setdefault(i, f"calm{i}" if len(steps) > 2 else "calm")
 
     def name(self) -> str:
         return self.NAMES[self.state_idx]
 
-    def update(self, temp: int | None) -> int | None:
-        """Returns the cap this machine proposes (None = full speed)."""
+    def update(self, temp: int | None, now: float = 0.0,
+               min_dwell: float = 0.0) -> int | None:
+        """Returns the cap this machine proposes (None = full speed).
+
+        min_dwell: seconds a state must be held before stepping back down
+        (towards boost), and before boost may re-enter calm.  A deeper
+        escalation (calm -> cool) is never delayed, so a runaway
+        temperature is reacted to immediately.
+        """
         steps = self.steps
+        was = self.state_idx
         if temp is None or not steps:
             return None
-        # Escalate while toasty.
-        while (self.state_idx is None and temp > steps[0]["enter"]) or \
+        dwell_ok = (self.last_change_t is None
+                    or now - self.last_change_t >= min_dwell)
+        # Escalate while toasty.  Deeper escalation never waits for dwell.
+        while (self.state_idx is None and dwell_ok
+               and temp > steps[0]["enter"]) or \
               (self.state_idx is not None
                and self.state_idx + 1 < len(steps)
                and temp > steps[self.state_idx + 1]["enter"]):
             self.state_idx = 0 if self.state_idx is None else self.state_idx + 1
-        # Cool down one level at a time.
-        if self.state_idx is not None and temp < steps[self.state_idx]["exit"]:
-            self.state_idx = (None if self.state_idx == 0 else self.state_idx - 1)
+        # Cool down one level at a time - dwell applies.
+        if self.state_idx is not None and dwell_ok \
+                and temp < steps[self.state_idx]["exit"]:
+            self.state_idx = (None if self.state_idx == 0
+                              else self.state_idx - 1)
+        if self.state_idx != was:
+            self.last_change_t = now
         return None if self.state_idx is None else steps[self.state_idx]["cap"]
 
 
@@ -778,6 +819,7 @@ class Manager:
         self.history = deque(maxlen=MAX_HISTORY_SAMPLES)
         self.reset_t = 0.0   # samples older than this cannot arm shift rules
         self.idle_active_prev = False
+        self.prev_usage_limiting = False
 
         self._logf = None
         self._log_path_open = None
@@ -842,7 +884,8 @@ class Manager:
         self.idle_logger.set_command("xprintidle")
 
     # ------------------------------------------------------------------
-    def apply_cap(self, cap: int | None, src: str | None):
+    def apply_cap(self, cap: int | None, src: str | None,
+                  extra: dict | None = None):
         """Apply the cap (MHz or None = full speed) if it changed."""
         if cap == self.applied:
             return
@@ -869,9 +912,12 @@ class Manager:
         if fmin is not None:
             msg += f" [current min freq {fmt_freq_mhz(fmin)}]"
         print(f"{log_time(time.time())} {msg}", flush=True)
-        self.jsonlog({"typ": "cap", "t": round(time.time(), 3),
-                      "from": None if prev in (None, self._applied_marker) else prev,
-                      "to": cap, "src": src})
+        ev = {"typ": "cap", "t": round(time.time(), 3),
+              "from": None if prev in (None, self._applied_marker) else prev,
+              "to": cap, "src": src or "startup"}
+        if extra:
+            ev.update(extra)
+        self.jsonlog(ev)
 
     # ------------------------------------------------------------------
     def decide(self, now: float, tmax: int | None, idle_ms: int | None,
@@ -883,7 +929,19 @@ class Manager:
             # The temp machine is left untouched (it resumes when off AC).
             return None, "on_ac", temp_state
 
-        temp_cap = self.temp_machine.update(tmax)
+        # Sensor smoothing: median of the last N samples' hottest core,
+        # so one blip - hot or cool - cannot flap the state machine.
+        # (History already includes the current sample.)
+        smooth_temp = tmax
+        if self.cfg.temp_smooth > 1 and tmax is not None:
+            vals = [s["tmax"] for s in self.history
+                    if s.get("tmax") is not None][-(self.cfg.temp_smooth):]
+            if vals:
+                smooth_temp = int(median(vals))
+
+        prev_temp_state = self.temp_machine.name()
+        temp_cap = self.temp_machine.update(smooth_temp, now,
+                                            self.cfg.temp_min_dwell)
         temp_state = self.temp_machine.name()
 
         ncpu = self.usage.ncpu
@@ -927,9 +985,18 @@ class Manager:
         if usage_cap is not None:
             proposals.append(("usage", usage_cap))
         if not proposals:
-            return None, "", temp_state
+            # Landing in boost: say WHY we left whatever limited us last.
+            reason = "boost"
+            if prev_temp_state != "boost" and temp_state == "boost":
+                reason = f"temp-recovered ({smooth_temp:g}C)"
+            elif self.prev_usage_limiting:
+                reason = "usage-cleared"
+            self.prev_usage_limiting = False
+            return None, reason, temp_state, smooth_temp
+            return None, reason, temp_state
         src, cap = min(proposals, key=lambda p: p[1] if p[1] is not None else 1 << 30)
-        return cap, src, temp_state
+        self.prev_usage_limiting = (src == "usage")
+        return cap, src, temp_state, smooth_temp
 
     # ------------------------------------------------------------------
     def run(self):
@@ -972,15 +1039,16 @@ class Manager:
             }
             self.history.append(sample)
 
-            cap, src, temp_state = self.decide(rec_t, sample["tmax"],
-                                               idle_ms, ac)
+            cap, src, temp_state, smooth_temp = self.decide(
+                rec_t, sample["tmax"], idle_ms, ac)
             src_logged = src if src else "boost"
             sample["cap"] = cap
             sample["src"] = src_logged
             sample["st"] = temp_state
             self.jsonlog({"typ": "sample", **sample})
 
-            self.apply_cap(cap, src or None)
+            self.apply_cap(cap, src or None,
+                           {"temp": smooth_temp, "st": temp_state})
 
             tick += 1
             if self.verbose >= 2 or (self.verbose >= 1 and tick % 15 == 0):
@@ -1086,6 +1154,8 @@ def print_cores(cfg_path: Path):
                 print(f"  idle gate: need user idle {cfg.idle_seconds:g}s")
             else:
                 print("  idle gate: disabled (user activity irrelevant)")
+            print(f"  temp sensor smoothing: median over {cfg.temp_smooth} "
+                  f"sample(s), min dwell {cfg.temp_min_dwell:g}s")
             print("  applying: " + (cfg.apply_command if cfg.apply_enabled
                                       else "DISABLED (decide-only mode)"))
         except ConfigError as e:
