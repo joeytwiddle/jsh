@@ -1084,7 +1084,9 @@ class Manager:
         # English reason for any temperature state change.
         temp_reason = ""
         if self.temp_machine.state_idx != prev_idx:
-            steps = self.cfg.temp_steps
+            # NOTE: index into the machine's OWN step list - which can be a
+            # reduced composition when steps are ignore_on_ac on AC.
+            steps = self.temp_machine.steps
             new_idx = self.temp_machine.state_idx
             if new_idx is None:
                 temp_reason = (f"recovered: cores under "
