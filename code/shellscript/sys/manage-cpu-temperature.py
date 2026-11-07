@@ -90,20 +90,19 @@ logging = true
 sensor = "auto"          # "auto", "coretemp", "sensors" or "none"
 
 # Sensor smoothing: the machine reacts to the MEDIAN of the last N samples'
-# hottest-core temperature, not to each instant.  A single 1s heat spike
-# (or one cool blip) then cannot flip the state; sustained heat still
-# limits within a few seconds.  1 = raw sensor.
+# hottest-core temperature, not to each instant.  1 = raw sensor.
 smoothing_samples = 3
 
-# Minimum seconds to hold a limiting state before stepping back down
-# (recovery debounce - useful on machines whose sensors react instantly to
-# the cap change, like this one).  0 = off.  A DEEPER escalation (e.g.
-# calm -> cool) is never delayed by this, so safety is unaffected.
-min_dwell_seconds = 0
+# Recovery confirmation: once limiting, the temperature must stay below
+# exit_temp CONTINUOUSLY for this many seconds before we boost again.
+# Entering a deeper limit is always immediate.  On machines whose sensors
+# react instantly to the cap change (like this one) this holds the cycle
+# from flapping; 0 = boost as soon as exit_temp is touched.
+min_dwell_seconds = 10
 
 # Hysteresis steps, hottest first: rising past enter_temp climbs by one
-# step per sample; falling below exit_temp drops by one step.  This keeps
-# the state from flapping around the thresholds.
+# step per sample; falling below exit_temp (and staying there for
+# min_dwell_seconds) drops by one step.
 [[temperature.step]]
 enter_temp = 50          # hot: limit to 900MHz
 exit_temp = 46
@@ -125,7 +124,9 @@ avg_usage_below = 10.0   # percent
 seconds = 120
 # While limiting, the cap HOLDS until usage stays above exit_average for
 # over_seconds (sustained work, not a 1s blip), or a burst rule fires.
-exit_average = 18.0
+# Note usage% is measured against the CURRENT cap, so exit numbers run a
+# lot higher than the entry numbers: 30% at 900MHz is like 90% at max.
+exit_average = 30.0
 over_seconds = 3
 cap_mhz = 400
 
@@ -133,8 +134,8 @@ cap_mhz = 400
 enabled = true
 avg_usage_below = 20.0
 seconds = 120
-exit_average = 22.0      # below the 25% burst floor, so 20-24% load can
-over_seconds = 3         #   still lift the cap without waiting for a burst
+exit_average = 40.0      # sticky beats twitchy
+over_seconds = 3
 cap_mhz = 900
 
 # Identical-shaped rules can be added freely, e.g. a 2GHz mid tier:
@@ -230,6 +231,25 @@ def home_of_current_user() -> str:
     return os.path.expanduser("~")
 
 
+def account_home() -> str:
+    """The shell account's home directory (from /etc/passwd), NOT whatever
+    $HOME the launching environment claims.  The default config/log paths
+    resolve against this, so launching from a directory-redirected HOME
+    does not split the config across two homes."""
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return os.path.expanduser("~")
+
+
+def default_config_path() -> Path:
+    return Path(account_home()) / ".config" / "manage-cpu-temperature" / "config.toml"
+
+
+def default_log_path() -> Path:
+    return Path(account_home()) / ".local" / "state" / "manage-cpu-temperature" / "log.jsonl"
+
+
 def expand_path(p: str) -> Path:
     """Expand ~ against the invoking user's home, sudo-aware.
 
@@ -298,7 +318,7 @@ class Config:
             self.sampling = 1.0
         self.ignore_on_ac = bool(self.raw.get("ignore_on_ac", False))
         self.logging = bool(self.raw.get("logging", False))
-        self.log_path = expand_path(str(self.raw.get("log_path", DEFAULT_LOG_PATH)))
+        self.log_path = expand_path(str(self.raw.get("log_path"))) if "log_path" in self.raw else default_log_path()
 
         # Temperature ------------------------------------------------------
         temp = self.raw.get("temperature", {})
@@ -717,7 +737,7 @@ class TempMachine:
         self.state_idx: int | None = None
         self.steps_key = tuple(sorted((s["enter"], s["exit"], s["cap"])
                                       for s in steps))
-        self.last_change_t: float | None = None
+        self.recovery_since: float | None = None
         for i, s in enumerate(steps):
             self.NAMES.setdefault(i, f"calm{i}" if len(steps) > 2 else "calm")
 
@@ -728,31 +748,33 @@ class TempMachine:
                min_dwell: float = 0.0) -> int | None:
         """Returns the cap this machine proposes (None = full speed).
 
-        min_dwell: seconds a state must be held before stepping back down
-        (towards boost), and before boost may re-enter calm.  A deeper
-        escalation (calm -> cool) is never delayed, so a runaway
-        temperature is reacted to immediately.
+        Asymmetry: entering (or deepening) a limitation is IMMEDIATE, but
+        stepping back down requires the temperature to have stayed below
+        exit_temp for min_dwell seconds continuously - be more sure
+        before boosting again.
         """
         steps = self.steps
         was = self.state_idx
         if temp is None or not steps:
             return None
-        dwell_ok = (self.last_change_t is None
-                    or now - self.last_change_t >= min_dwell)
-        # Escalate while toasty.  Deeper escalation never waits for dwell.
-        while (self.state_idx is None and dwell_ok
-               and temp > steps[0]["enter"]) or \
+        # Escalate while toasty - never wait.
+        while (self.state_idx is None and temp > steps[0]["enter"]) or \
               (self.state_idx is not None
                and self.state_idx + 1 < len(steps)
                and temp > steps[self.state_idx + 1]["enter"]):
             self.state_idx = 0 if self.state_idx is None else self.state_idx + 1
-        # Cool down one level at a time - dwell applies.
-        if self.state_idx is not None and dwell_ok \
-                and temp < steps[self.state_idx]["exit"]:
-            self.state_idx = (None if self.state_idx == 0
-                              else self.state_idx - 1)
+        # Recovery: one level down, only once the sensor has continuously
+        # been below this step's exit threshold for min_dwell.
+        if self.state_idx is not None and temp < steps[self.state_idx]["exit"]:
+            if self.recovery_since is None:
+                self.recovery_since = now
+            elif now - self.recovery_since >= min_dwell:
+                self.state_idx = (None if self.state_idx == 0
+                                  else self.state_idx - 1)
+        else:
+            self.recovery_since = None   # any hot reading resets recovery
         if self.state_idx != was:
-            self.last_change_t = now
+            self.recovery_since = None
         return None if self.state_idx is None else steps[self.state_idx]["cap"]
 
 
@@ -822,7 +844,7 @@ class Manager:
         self.stop = False
         self.hup = False
 
-        self.cfg_path = expand_path(args.config or DEFAULT_CONFIG_PATH)
+        self.cfg_path = expand_path(args.config) if args.config else default_config_path()
         ensure_default_config(self.cfg_path)
         self.cfg = Config(self.cfg_path, noisy=True)
 
@@ -1264,7 +1286,7 @@ BUCKETS = [0, 5, 10, 20, 40, 70, 101]
 
 def run_stats(cfg_path: Path, spec: str):
     # Which log to read: from config if it exists, else the default.
-    log_path = expand_path(DEFAULT_LOG_PATH)
+    log_path = default_log_path()
     if cfg_path.exists():
         try:
             cfg = Config(cfg_path)
@@ -1409,15 +1431,14 @@ def build_argparser() -> argparse.ArgumentParser:
     return ap
 
 
-def reexec_as_root(args) -> None:
+def reexec_as_root(args, cfg_path: Path) -> None:
     """The daemon needs root (cpupower). Re-exec via sudo, preserving the
     invoking user's config path and display for xprintidle."""
-    cfg = expand_path(args.config or DEFAULT_CONFIG_PATH)
     cmd = ["sudo", "--", "env", f"PATH={os.environ.get('PATH', '/usr/bin:/bin')}"]
     for var in ("DISPLAY", "XAUTHORITY"):
         if var in os.environ:
             cmd.append(f"{var}={os.environ[var]}")
-    cmd += [sys.executable, str(Path(__file__).resolve()), "-c", str(cfg)]
+    cmd += [sys.executable, str(Path(__file__).resolve()), "-c", str(cfg_path)]
     if args.watch:
         cmd.append("-w")
     cmd += ["-v"] * max(0, args.verbose)
@@ -1426,7 +1447,9 @@ def reexec_as_root(args) -> None:
 
 def main() -> int:
     args = build_argparser().parse_args()
-    cfg_path = expand_path(args.config or DEFAULT_CONFIG_PATH)
+    # An explicit -c path is honoured as given; otherwise the default
+    # resolves against the account's real home, not $HOME.
+    cfg_path = expand_path(args.config) if args.config else default_config_path()
 
     if args.print_cores:
         print_cores(cfg_path)
@@ -1447,7 +1470,7 @@ def main() -> int:
     if os.geteuid() != 0 and probe.apply_enabled:
         # cpupower needs root; hop there.  (Decide-only mode - apply.enabled
         # = false - deliberately needs no root.)
-        reexec_as_root(args)
+        reexec_as_root(args, cfg_path)
 
     Manager(args).run()
     return 0
