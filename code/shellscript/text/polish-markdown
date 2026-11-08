@@ -1038,7 +1038,8 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
 
 
 _NUMBER_RE = re.compile(
-    r"[-+±−~≈<>×]?\s*[$£€]?(\d[\d,_]*(\.\d+)?|\.\d+)\s*(%|[a-zA-Zµ×]{1,4})?")
+    r"[-+±−~≈<>×]?\s*(?:[$¢£¥€]|[\u20a0-\u20cf])?(\d[\d,_]*(\.\d+)?|\.\d+)\s*"
+    r"(?:[eE][+−-]?\d+)?\s*(%|[a-zA-Zµ×]{1,4})?")
 _NUMBER_LIST_RE = re.compile(rf"{_NUMBER_RE.pattern}(\s*[/–:-]\s*{_NUMBER_RE.pattern})*")
 _PLACEHOLDERS = {"-", "–", "—", "?", "…", "n/a", "na", "none"}
 
