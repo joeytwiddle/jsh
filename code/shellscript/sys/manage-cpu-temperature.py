@@ -881,7 +881,9 @@ def eval_burst_rules(rules: list[dict], history: deque, now: float,
                    else rule["per_core"] / ncpu)
             avg = sum(vals) / len(vals)
             if avg > thr:
-                matches.append(rule)
+                matches.append({**rule, "match_text": (
+                    f"{rule['seconds']:.0f}s avg {avg:.1f}% > "
+                    f"{thr:g}%")})
         else:  # busiest_core_above
             # Require the busiest core to be above the value across the
             # WHOLE window: work has to be pegging cores for the full
@@ -890,7 +892,9 @@ def eval_burst_rules(rules: list[dict], history: deque, now: float,
             busy = [s.get("busiest") for s in win
                     if s.get("busiest") is not None]
             if len(busy) >= 2 and all(v >= rule["value"] for v in busy):
-                matches.append(rule)
+                matches.append({**rule, "match_text": (
+                    f"{rule['seconds']:.0f}s busiest-core >= {rule['value']:g}% "
+                    f"for {len(busy)} samples (min {min(busy):.1f}%)")})
     return matches
 
 
@@ -1124,13 +1128,7 @@ class Manager:
         bursts = eval_burst_rules(burst_rules_active, self.history, now, ncpu)
         if bursts:
             self.reset_t = now
-            names = []
-            for b in bursts:
-                if "value" in b and b["value"]:
-                    thr = f"{b['value']:g}"
-                else:
-                    thr = f"{b['per_core']:g}/{ncpu}"
-                names.append(f"{b['type']}:{thr}")
+            names = [b.get("match_text") for b in bursts]
             self.vprint(f"burst! ({', '.join(names)}): usage-limiting cleared")
             self.jsonlog({"typ": "burst", "t": round(now, 3), "rules": names})
             lift_texts.append(
