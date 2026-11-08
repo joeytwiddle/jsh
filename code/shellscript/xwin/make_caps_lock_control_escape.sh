@@ -1,4 +1,5 @@
-#!/bin/bash
+#!/bin/sh
+set -e
 
 pkill -u "$UID" xcape
 setxkbmap -option 'caps:ctrl_modifier'
