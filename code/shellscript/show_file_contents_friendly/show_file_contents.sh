@@ -89,7 +89,9 @@ then
     then hexdump -C "$filename" | less -REX
     else file "$filename"
     fi
-elif [ -z "$SHOW_FILE_CONTENTS_SKIP_MARKDOWN_TABLE_FORMATTING" ] && is_markdown_with_table "$filename"
+# Now enabled for all markdown files: I want the text rewrapping feature, regardless of whether or not it contains a table
+#elif [ -z "$SHOW_FILE_CONTENTS_SKIP_MARKDOWN_TABLE_FORMATTING" ] && is_markdown_with_table "$filename"
+elif is_markdown "$filename"
 then
     # glow renders Markdown tables better than bat does
     # (mdcat also formats tables, but it does not wrap text in cells)
