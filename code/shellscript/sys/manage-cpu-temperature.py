@@ -170,12 +170,14 @@ cap_mhz = 900
 # against the JSONL log (count "burst" events).
 [[burst_rule]]
 enabled = true
+name = "cpu-heavy"
 type = "cpu_average_above"
 value = 40.0             # was 25 - fired on every browser blip
 seconds = 2
 
 [[burst_rule]]
 enabled = true
+name = "pegged-core"
 type = "busiest_core_always_above"
 value = 90.0
 seconds = 2
@@ -330,7 +332,7 @@ class Config:
         "shift_rule": {"enabled", "avg_usage_below", "seconds", "cap_mhz",
                        "exit_average", "over_seconds", "name", "ignore_on_ac"},
         "burst_rule": {"enabled", "type", "value", "per_core", "seconds",
-                       "ignore_on_ac"},
+                       "ignore_on_ac", "name"},
         "idle": {"enabled", "seconds", "command"},
         "apply": {"enabled", "command"},
     }
@@ -465,6 +467,7 @@ class Config:
                 continue
             if rule.get("enabled", True):
                 burst_rules.append({
+                    "name": str(rule.get("name", rtype)),
                     "type": rtype,
                     "ignore_on_ac": bool(rule.get("ignore_on_ac", False)),
                     "value": float(rule.get("value", 0.0)),
@@ -1173,7 +1176,7 @@ class Manager:
         bursts = eval_burst_rules(burst_rules_active, self.history, now, ncpu)
         if bursts:
             self.reset_t = now
-            names = [b.get("match_text") for b in bursts]
+            names = [f"{b['name']}: {b['match_text']}" for b in bursts]
             self.vprint(f"burst! ({', '.join(names)}): usage-limiting cleared")
             self.jsonlog({"typ": "burst", "t": round(now, 3), "rules": names})
             lift_texts.append(
@@ -1462,7 +1465,8 @@ def print_cores(cfg_path: Path):
             for b in cfg.burst_rules:
                 thr = (f"{b['value']:g}%" if "value" in b and b["value"]
                        else f"{b['per_core']:g}/ncores")
-                print(f"  burst: {b['type']} > {thr} over {b['seconds']:.0f}s -> boost")
+                print(f"  burst {b['name']}: {b['type']} > {thr} over "
+                      f"{b['seconds']:.0f}s -> boost")
             if cfg.idle_enabled:
                 print(f"  idle gate: need user idle {cfg.idle_seconds:g}s")
             else:
