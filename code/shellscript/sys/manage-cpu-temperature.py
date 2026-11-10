@@ -441,21 +441,40 @@ class Config:
             if rtype not in ("aggregate_above", "busiest_core_above"):
                 self.warnings.append(f"[[burst_rule]] type {rtype!r} unknown; rule ignored")
                 continue
-            if "value" not in rule and "per_core" not in rule \
-                    and "average_value" not in rule:
+
+            # aggregate_above's 'value' is already a window average, so an
+            # 'average_value' there is just a misnamed 'value' - alias it
+            # (otherwise a missing 'value' would leave the rule with a
+            # degenerate 0% threshold that fires every sample).  On
+            # busiest_core_above, 'average_value' switches to mean
+            # semantics and beats a plain 'value' when both appear.
+            if rule.get("average_value") is not None:
+                if rtype == "aggregate_above":
+                    if "value" in rule:
+                        self.warnings.append(
+                            "[[burst_rule]]: aggregate_above has both "
+                            "'value' and 'average_value' - 'value' wins")
+                    else:
+                        self.warnings.append(
+                            "[[burst_rule]]: aggregate_above is already an "
+                            "average test - 'average_value' treated as "
+                            "'value' (prefer 'value')")
+                    rule = {**rule, "value": float(rule["average_value"])}
+                elif "value" in rule:
+                    self.warnings.append(
+                        "[[burst_rule]]: busiest rule has both 'value' and "
+                        "'average_value' - 'average_value' wins")
+            if "value" not in rule and "per_core" not in rule:
                 self.warnings.append(
-                    "[[burst_rule]] needs 'value' or 'per_core' or "
-                    "'average_value'; rule ignored")
+                    "[[burst_rule]] needs 'value' or 'per_core' (or "
+                    "'average_value'); rule ignored")
                 continue
-            if "value" in rule and "average_value" in rule:
+            if float(rule.get("value", 0.0) or 0.0) <= 0 and \
+                    float(rule.get("per_core", 0.0) or 0.0) <= 0:
                 self.warnings.append(
-                    "[[burst_rule]] has both 'value' and 'average_value' - "
-                    "'average_value' wins; remove the one you do not want")
-            if rule.get("average_value") is not None and rtype != "busiest_core_above":
-                self.warnings.append(
-                    "'average_value' only applies to busiest_core_above "
-                    "(aggregate_above's 'value' is already a window "
-                    "average); key ignored")
+                    "[[burst_rule]] threshold must be above 0 - a zero "
+                    "threshold would fire every sample; rule ignored")
+                continue
             if rule.get("enabled", True):
                 burst_rules.append({
                     "type": rtype,
