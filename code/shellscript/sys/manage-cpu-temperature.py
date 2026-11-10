@@ -158,9 +158,12 @@ cap_mhz = 900
 # Burst rules only exit usage-based limiting; the temperature machine
 # still applies if the chip is hot.
 # type = "aggregate_above":  average combined usage over `seconds` > value
-# type = "busiest_core_above":  every sample in the window has its busiest
-#   core over value (sustained pegging, regardless of which core the
-#   scheduler moved work to).  One busy blip is NOT a burst.
+# type = "busiest_core_above":  two threshold modes:
+#   value         every sample in the window has its busiest core at/above
+#                 it (sustained pegging, whichever core; one quiet sample
+#                 kills it)
+#   average_value the MEAN busiest core over `seconds` is at/above it
+#                 (tolerates brief dips)
 # Keep these thresholds well above ambient background load: they fire
 # constantly otherwise, yanking you back to full speed all day.  Tune
 # against the JSONL log (count "burst" events).
@@ -175,6 +178,12 @@ enabled = true
 type = "busiest_core_above"
 value = 90.0
 seconds = 2
+
+# A more tolerant busiest-core rule: dips allowed, mean must hold:
+# [[burst_rule]]
+# type = "busiest_core_above"
+# average_value = 60.0
+# seconds = 10
 
 # The "smeared pegged core" heuristic: one core's worth of work spread
 # evenly across the machine (the scheduler dodges between cores).  On an
@@ -320,7 +329,7 @@ class Config:
         "shift_rule": {"enabled", "avg_usage_below", "seconds", "cap_mhz",
                        "exit_average", "over_seconds", "name", "ignore_on_ac"},
         "burst_rule": {"enabled", "type", "value", "per_core", "seconds",
-                       "ignore_on_ac"},
+                       "ignore_on_ac", "average_value"},
         "idle": {"enabled", "seconds", "command"},
         "apply": {"enabled", "command"},
     }
@@ -432,13 +441,28 @@ class Config:
             if rtype not in ("aggregate_above", "busiest_core_above"):
                 self.warnings.append(f"[[burst_rule]] type {rtype!r} unknown; rule ignored")
                 continue
-            if "value" not in rule and "per_core" not in rule:
-                self.warnings.append("[[burst_rule]] needs 'value' or 'per_core'; rule ignored")
+            if "value" not in rule and "per_core" not in rule \
+                    and "average_value" not in rule:
+                self.warnings.append(
+                    "[[burst_rule]] needs 'value' or 'per_core' or "
+                    "'average_value'; rule ignored")
                 continue
+            if "value" in rule and "average_value" in rule:
+                self.warnings.append(
+                    "[[burst_rule]] has both 'value' and 'average_value' - "
+                    "'average_value' wins; remove the one you do not want")
+            if rule.get("average_value") is not None and rtype != "busiest_core_above":
+                self.warnings.append(
+                    "'average_value' only applies to busiest_core_above "
+                    "(aggregate_above's 'value' is already a window "
+                    "average); key ignored")
             if rule.get("enabled", True):
                 burst_rules.append({
                     "type": rtype,
                     "ignore_on_ac": bool(rule.get("ignore_on_ac", False)),
+                    "average_value": (float(rule["average_value"])
+                                      if rule.get("average_value") is not None
+                                      else None),
                     "value": float(rule.get("value", 0.0)),
                     "per_core": float(rule.get("per_core", 0.0)),
                     "seconds": float(rule.get("seconds", 2)),
@@ -891,13 +915,25 @@ def eval_burst_rules(rules: list[dict], history: deque, now: float,
                     f"{rule['seconds']:.0f}s avg {avg:.1f}% > "
                     f"{thr:g}%")})
         else:  # busiest_core_above
-            # Require the busiest core to be above the value across the
-            # WHOLE window: work has to be pegging cores for the full
-            # `seconds`, no matter which core - a single 1s blip does not
-            # count as a burst.
+            # Two threshold modes:
+            #   value         -> EVERY sample in the window has its busiest
+            #                    core at/above it: work pegging cores for the
+            #                    whole `seconds`, whichever core the scheduler
+            #                    parked it on.  One quiet sample kills it.
+            #   average_value -> the MEAN busiest core over the window is
+            #                    at/above it: sustained busy pressure that
+            #                    tolerates brief dips.
             busy = [s.get("busiest") for s in win
                     if s.get("busiest") is not None]
-            if len(busy) >= 2 and all(v >= rule["value"] for v in busy):
+            if len(busy) < 2:
+                continue
+            if rule.get("average_value") is not None:
+                avg = sum(busy) / len(busy)
+                if avg >= rule["average_value"]:
+                    matches.append({**rule, "match_text": (
+                        f"{rule['seconds']:.0f}s busiest-core avg "
+                        f"{avg:.1f}% >= {rule['average_value']:g}%")})
+            elif all(v >= rule["value"] for v in busy):
                 matches.append({**rule, "match_text": (
                     f"{rule['seconds']:.0f}s busiest-core >= {rule['value']:g}% "
                     f"for {len(busy)} samples (min {min(busy):.1f}%)")})
