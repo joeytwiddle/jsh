@@ -157,32 +157,33 @@ cap_mhz = 900
 # --- Burst rules: full speed the moment real work appears -------------------
 # Burst rules only exit usage-based limiting; the temperature machine
 # still applies if the chip is hot.
-# type = "aggregate_above":  average combined usage over `seconds` > value
-# type = "busiest_core_above":  two threshold modes:
-#   value         every sample in the window has its busiest core at/above
-#                 it (sustained pegging, whichever core; one quiet sample
-#                 kills it)
-#   average_value the MEAN busiest core over `seconds` is at/above it
-#                 (tolerates brief dips)
+# Three types:
+# type = "cpu_average_above":  average combined CPU usage over `seconds`
+#   > value (all cores combined)
+# type = "busiest_core_always_above":  EVERY sample in the window has its
+#   busiest core at/above value (sustained pegging, whichever core; one
+#   quiet sample kills it)
+# type = "busiest_core_average_above":  the MEAN busiest core over
+#   `seconds` is at/above value (tolerates brief dips)
 # Keep these thresholds well above ambient background load: they fire
 # constantly otherwise, yanking you back to full speed all day.  Tune
 # against the JSONL log (count "burst" events).
 [[burst_rule]]
 enabled = true
-type = "aggregate_above"
+type = "cpu_average_above"
 value = 40.0             # was 25 - fired on every browser blip
 seconds = 2
 
 [[burst_rule]]
 enabled = true
-type = "busiest_core_above"
+type = "busiest_core_always_above"
 value = 90.0
 seconds = 2
 
 # A more tolerant busiest-core rule: dips allowed, mean must hold:
 # [[burst_rule]]
-# type = "busiest_core_above"
-# average_value = 60.0
+# type = "busiest_core_average_above"
+# value = 60.0
 # seconds = 10
 
 # The "smeared pegged core" heuristic: one core's worth of work spread
@@ -191,7 +192,7 @@ seconds = 2
 # 10% shift rule above, so it can cause drop/boost oscillation.  Off by
 # default; enable and watch the logs to decide.
 # [[burst_rule]]
-# type = "aggregate_above"
+# type = "cpu_average_above"
 # per_core = 95.0    # meaning: value = 95 / number-of-cores
 # seconds = 2
 
@@ -329,7 +330,7 @@ class Config:
         "shift_rule": {"enabled", "avg_usage_below", "seconds", "cap_mhz",
                        "exit_average", "over_seconds", "name", "ignore_on_ac"},
         "burst_rule": {"enabled", "type", "value", "per_core", "seconds",
-                       "ignore_on_ac", "average_value"},
+                       "ignore_on_ac"},
         "idle": {"enabled", "seconds", "command"},
         "apply": {"enabled", "command"},
     }
@@ -433,41 +434,28 @@ class Config:
 
         # Burst rules ------------------------------------------------------
         burst_rules = []
+        RENAMED = {
+            "aggregate_above": "cpu_average_above",
+            "busiest_core_above": ("busiest_core_always_above or "
+                                   "busiest_core_average_above"),
+        }
         for rule in self.raw.get("burst_rule", []):
             for k in rule:
                 if k not in self.KNOWN["burst_rule"]:
                     self.warnings.append("[[burst_rule]]: unknown key " + repr(k))
-            rtype = str(rule.get("type", "aggregate_above")).lower()
-            if rtype not in ("aggregate_above", "busiest_core_above"):
+            rtype = str(rule.get("type", "cpu_average_above")).lower()
+            if rtype in RENAMED:
+                self.warnings.append(
+                    f"[[burst_rule]] type {rtype!r} was renamed to "
+                    f"{RENAMED[rtype]!r}; rule ignored")
+                continue
+            if rtype not in ("cpu_average_above", "busiest_core_always_above",
+                             "busiest_core_average_above"):
                 self.warnings.append(f"[[burst_rule]] type {rtype!r} unknown; rule ignored")
                 continue
-
-            # aggregate_above's 'value' is already a window average, so an
-            # 'average_value' there is just a misnamed 'value' - alias it
-            # (otherwise a missing 'value' would leave the rule with a
-            # degenerate 0% threshold that fires every sample).  On
-            # busiest_core_above, 'average_value' switches to mean
-            # semantics and beats a plain 'value' when both appear.
-            if rule.get("average_value") is not None:
-                if rtype == "aggregate_above":
-                    if "value" in rule:
-                        self.warnings.append(
-                            "[[burst_rule]]: aggregate_above has both "
-                            "'value' and 'average_value' - 'value' wins")
-                    else:
-                        self.warnings.append(
-                            "[[burst_rule]]: aggregate_above is already an "
-                            "average test - 'average_value' treated as "
-                            "'value' (prefer 'value')")
-                    rule = {**rule, "value": float(rule["average_value"])}
-                elif "value" in rule:
-                    self.warnings.append(
-                        "[[burst_rule]]: busiest rule has both 'value' and "
-                        "'average_value' - 'average_value' wins")
             if "value" not in rule and "per_core" not in rule:
                 self.warnings.append(
-                    "[[burst_rule]] needs 'value' or 'per_core' (or "
-                    "'average_value'); rule ignored")
+                    "[[burst_rule]] needs 'value' or 'per_core'; rule ignored")
                 continue
             if float(rule.get("value", 0.0) or 0.0) <= 0 and \
                     float(rule.get("per_core", 0.0) or 0.0) <= 0:
@@ -479,9 +467,6 @@ class Config:
                 burst_rules.append({
                     "type": rtype,
                     "ignore_on_ac": bool(rule.get("ignore_on_ac", False)),
-                    "average_value": (float(rule["average_value"])
-                                      if rule.get("average_value") is not None
-                                      else None),
                     "value": float(rule.get("value", 0.0)),
                     "per_core": float(rule.get("per_core", 0.0)),
                     "seconds": float(rule.get("seconds", 2)),
@@ -922,7 +907,7 @@ def eval_burst_rules(rules: list[dict], history: deque, now: float,
                and now - rule["seconds"] <= s["t"] <= now]
         if not win:
             continue
-        if rule["type"] == "aggregate_above":
+        if rule["type"] == "cpu_average_above":
             vals = [s["agg"] for s in win if s.get("agg") is not None]
             if not vals:
                 continue
@@ -933,29 +918,28 @@ def eval_burst_rules(rules: list[dict], history: deque, now: float,
                 matches.append({**rule, "match_text": (
                     f"{rule['seconds']:.0f}s avg {avg:.1f}% > "
                     f"{thr:g}%")})
-        else:  # busiest_core_above
-            # Two threshold modes:
-            #   value         -> EVERY sample in the window has its busiest
-            #                    core at/above it: work pegging cores for the
-            #                    whole `seconds`, whichever core the scheduler
-            #                    parked it on.  One quiet sample kills it.
-            #   average_value -> the MEAN busiest core over the window is
-            #                    at/above it: sustained busy pressure that
-            #                    tolerates brief dips.
+        else:  # busiest_core_always_above / busiest_core_average_above
             busy = [s.get("busiest") for s in win
                     if s.get("busiest") is not None]
             if len(busy) < 2:
                 continue
-            if rule.get("average_value") is not None:
+            if rule["type"] == "busiest_core_average_above":
+                # the MEAN busiest core over the window: sustained busy
+                # pressure that tolerates brief dips.
                 avg = sum(busy) / len(busy)
-                if avg >= rule["average_value"]:
+                if avg >= rule["value"]:
                     matches.append({**rule, "match_text": (
                         f"{rule['seconds']:.0f}s busiest-core avg "
-                        f"{avg:.1f}% >= {rule['average_value']:g}%")})
-            elif all(v >= rule["value"] for v in busy):
-                matches.append({**rule, "match_text": (
-                    f"{rule['seconds']:.0f}s busiest-core >= {rule['value']:g}% "
-                    f"for {len(busy)} samples (min {min(busy):.1f}%)")})
+                        f"{avg:.1f}% >= {rule['value']:g}%")})
+            else:  # busiest_core_always_above
+                # EVERY sample in the window has its busiest core at/above
+                # the value: work pegging cores for the whole `seconds`,
+                # whichever core the scheduler parked it on.  One quiet
+                # sample kills it.
+                if all(v >= rule["value"] for v in busy):
+                    matches.append({**rule, "match_text": (
+                        f"{rule['seconds']:.0f}s busiest-core >= {rule['value']:g}% "
+                        f"for {len(busy)} samples (min {min(busy):.1f}%)")})
     return matches
 
 
