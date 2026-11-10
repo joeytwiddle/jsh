@@ -260,6 +260,12 @@ def account_home() -> str:
     $HOME the launching environment claims.  The default config/log paths
     resolve against this, so launching from a directory-redirected HOME
     does not split the config across two homes."""
+    su = os.environ.get("SUDO_USER")
+    if su:
+        try:
+            return pwd.getpwnam(su).pw_dir
+        except KeyError:
+            pass
     try:
         return pwd.getpwuid(os.getuid()).pw_dir
     except KeyError:
