@@ -131,12 +131,13 @@ enabled = true
 name = "cpu-idle"
 avg_usage_below = 10.0   # percent
 seconds = 120
-# While limiting, the cap HOLDS until usage stays above exit_average for
-# over_seconds (sustained work, not a 1s blip), or a burst rule fires.
+# While limiting, the cap HOLDS until usage stays above
+# exit_average_above for exit_seconds (sustained work, not a 1s blip),
+# or a burst rule fires.
 # Note usage% is measured against the CURRENT cap, so exit numbers run a
 # lot higher than the entry numbers: 30% at 900MHz is like 90% at max.
-exit_average = 30.0
-over_seconds = 3
+exit_average_above = 30.0
+exit_seconds = 3
 cap_mhz = 400
 
 [[shift_rule]]
@@ -144,8 +145,8 @@ enabled = true
 name = "cpu-light"
 avg_usage_below = 20.0
 seconds = 120
-exit_average = 40.0      # sticky beats twitchy
-over_seconds = 3
+exit_average_above = 40.0   # sticky beats twitchy
+exit_seconds = 3
 cap_mhz = 900
 
 # Identical-shaped rules can be added freely, e.g. a 2GHz mid tier:
@@ -157,35 +158,34 @@ cap_mhz = 900
 # --- Burst rules: full speed the moment real work appears -------------------
 # Burst rules only exit usage-based limiting; the temperature machine
 # still applies if the chip is hot.
-# Three types:
-# type = "cpu_average_above":  average combined CPU usage over `seconds`
-#   > value (all cores combined)
-# type = "busiest_core_always_above":  EVERY sample in the window has its
-#   busiest core at/above value (sustained pegging, whichever core; one
+# The threshold KEY picks the test, and carries the threshold as its
+# value - exactly one per rule:
+# cpu_average_above = X:  average combined CPU usage over `seconds` > X
+#   (all cores combined; add per_core = true to divide X by the core
+#   count)
+# busiest_core_always_above = X:  EVERY sample in the window has its
+#   busiest core at/above X (sustained pegging, whichever core; one
 #   quiet sample kills it)
-# type = "busiest_core_average_above":  the MEAN busiest core over
-#   `seconds` is at/above value (tolerates brief dips)
+# busiest_core_average_above = X:  the MEAN busiest core over `seconds`
+#   is at/above X (tolerates brief dips)
 # Keep these thresholds well above ambient background load: they fire
 # constantly otherwise, yanking you back to full speed all day.  Tune
 # against the JSONL log (count "burst" events).
 [[burst_rule]]
 enabled = true
 name = "cpu-heavy"
-type = "cpu_average_above"
-value = 40.0             # was 25 - fired on every browser blip
+cpu_average_above = 40.0    # was 25 - fired on every browser blip
 seconds = 2
 
 [[burst_rule]]
 enabled = true
 name = "pegged-core"
-type = "busiest_core_always_above"
-value = 90.0
+busiest_core_always_above = 90.0
 seconds = 2
 
 # A more tolerant busiest-core rule: dips allowed, mean must hold:
 # [[burst_rule]]
-# type = "busiest_core_average_above"
-# value = 60.0
+# busiest_core_average_above = 60.0
 # seconds = 10
 
 # The "smeared pegged core" heuristic: one core's worth of work spread
@@ -194,8 +194,8 @@ seconds = 2
 # 10% shift rule above, so it can cause drop/boost oscillation.  Off by
 # default; enable and watch the logs to decide.
 # [[burst_rule]]
-# type = "cpu_average_above"
-# per_core = 95.0    # meaning: value = 95 / number-of-cores
+# cpu_average_above = 95.0
+# per_core = true         # meaning: threshold = 95 / number-of-cores
 # seconds = 2
 
 # --- Idle gate (optional AND-condition for shift rules) ---------------------
@@ -330,9 +330,12 @@ class Config:
         "temperature.step": {"enabled", "enter_temp", "exit_temp", "cap_mhz",
                              "ignore_on_ac", "name"},
         "shift_rule": {"enabled", "avg_usage_below", "seconds", "cap_mhz",
-                       "exit_average", "over_seconds", "name", "ignore_on_ac"},
-        "burst_rule": {"enabled", "type", "value", "per_core", "seconds",
-                       "ignore_on_ac", "name"},
+                       "exit_average_above", "exit_seconds", "name",
+                       "ignore_on_ac"},
+        "burst_rule": {"enabled", "name", "ignore_on_ac", "seconds",
+                       "per_core", "cpu_average_above",
+                       "busiest_core_always_above",
+                       "busiest_core_average_above"},
         "idle": {"enabled", "seconds", "command"},
         "apply": {"enabled", "command"},
     }
@@ -408,7 +411,18 @@ class Config:
 
         # Shift rules ------------------------------------------------------
         shift_rules = []
+        SHIFT_RENAMED = {"over_seconds": "exit_seconds",
+                         "exit_average": "exit_average_above"}
         for rule in self.raw.get("shift_rule", []):
+            # Migrate renamed keys before validation, so an old-key config
+            # keeps its exit guard instead of silently losing it.
+            for old_k, new_k in SHIFT_RENAMED.items():
+                if old_k in rule:
+                    self.warnings.append(
+                        f"[[shift_rule]]: {old_k!r} was renamed to "
+                        f"{new_k!r} - using it")
+                    val = rule.pop(old_k)
+                    rule = {**rule, new_k: val}
             for k in rule:
                 if k not in self.KNOWN["shift_rule"]:
                     self.warnings.append("[[shift_rule]]: unknown key " + repr(k))
@@ -417,10 +431,10 @@ class Config:
                 self.warnings.append(f"[[shift_rule]] missing {sorted(missing)}; rule ignored")
                 continue
             if rule.get("enabled", True):
-                ea = rule.get("exit_average")
+                ea = rule.get("exit_average_above")
                 if ea is not None and float(ea) <= float(rule["avg_usage_below"]):
                     self.warnings.append(
-                        f"[[shift_rule]] exit_average {float(ea):g} <= "
+                        f"[[shift_rule]] exit_average_above {float(ea):g} <= "
                         f"avg_usage_below {float(rule['avg_usage_below']):g}: "
                         f"the exit guard can never hold the cap")
                 shift_rules.append({
@@ -429,38 +443,58 @@ class Config:
                     "avg_below": float(rule["avg_usage_below"]),
                     "seconds": float(rule["seconds"]),
                     "cap": int(rule["cap_mhz"]),
-                    "exit_average": (float(ea) if ea is not None else None),
-                    "over_seconds": float(rule.get("over_seconds", 3.0)),
+                    "exit_average_above": (float(ea) if ea is not None else None),
+                    "exit_seconds": float(rule.get("exit_seconds", 3.0)),
                 })
         self.shift_rules = shift_rules
 
         # Burst rules ------------------------------------------------------
+        # The threshold key IS the type: exactly one of cpu_average_above /
+        # busiest_core_always_above / busiest_core_average_above per rule,
+        # carrying the threshold as its value.  per_core = true divides the
+        # cpu_average_above threshold by the core count (smeared rule).
         burst_rules = []
-        RENAMED = {
-            "aggregate_above": "cpu_average_above",
-            "busiest_core_above": ("busiest_core_always_above or "
+        THRESHOLD_KEYS = ("cpu_average_above", "busiest_core_always_above",
+                          "busiest_core_average_above")
+        LEGACY_TYPES = {
+            "aggregate_above": ("cpu_average_above", None),
+            "busiest_core_above": ("busiest_core_always_above",
                                    "busiest_core_average_above"),
         }
         for rule in self.raw.get("burst_rule", []):
             for k in rule:
                 if k not in self.KNOWN["burst_rule"]:
+                    if k == "type":
+                        continue   # handled below with a rename hint
                     self.warnings.append("[[burst_rule]]: unknown key " + repr(k))
-            rtype = str(rule.get("type", "cpu_average_above")).lower()
-            if rtype in RENAMED:
+            if "type" in rule:
+                old = str(rule["type"]).lower()
+                if old in LEGACY_TYPES:
+                    main, alt = LEGACY_TYPES[old]
+                    hint = f"{main!r}" + (f" or {alt!r}" if alt else "")
+                    self.warnings.append(
+                        f"[[burst_rule]]: 'type = {old!r}' was replaced by "
+                        f"threshold keys - write {hint} = <percent>; "
+                        f"rule ignored")
+                else:
+                    self.warnings.append(
+                        f"[[burst_rule]]: unknown type {old!r}; rule ignored")
+                continue
+            present = [k for k in THRESHOLD_KEYS if k in rule]
+            if len(present) > 1:
                 self.warnings.append(
-                    f"[[burst_rule]] type {rtype!r} was renamed to "
-                    f"{RENAMED[rtype]!r}; rule ignored")
+                    "[[burst_rule]]: threshold keys are mutually exclusive "
+                    f"- found {present}; rule ignored")
                 continue
-            if rtype not in ("cpu_average_above", "busiest_core_always_above",
-                             "busiest_core_average_above"):
-                self.warnings.append(f"[[burst_rule]] type {rtype!r} unknown; rule ignored")
-                continue
-            if "value" not in rule and "per_core" not in rule:
+            if not present:
                 self.warnings.append(
-                    "[[burst_rule]] needs 'value' or 'per_core'; rule ignored")
+                    "[[burst_rule]]: needs one threshold key: "
+                    f"{', '.join(THRESHOLD_KEYS)}; rule ignored")
                 continue
-            if float(rule.get("value", 0.0) or 0.0) <= 0 and \
-                    float(rule.get("per_core", 0.0) or 0.0) <= 0:
+            rtype = present[0]
+            thr = float(rule[rtype])
+            per_core = bool(rule.get("per_core", False))
+            if thr <= 0:
                 self.warnings.append(
                     "[[burst_rule]] threshold must be above 0 - a zero "
                     "threshold would fire every sample; rule ignored")
@@ -470,8 +504,8 @@ class Config:
                     "name": str(rule.get("name", rtype)),
                     "type": rtype,
                     "ignore_on_ac": bool(rule.get("ignore_on_ac", False)),
-                    "value": float(rule.get("value", 0.0)),
-                    "per_core": float(rule.get("per_core", 0.0)),
+                    "value": thr,
+                    "per_core": per_core,
                     "seconds": float(rule.get("seconds", 2)),
                 })
         self.burst_rules = burst_rules
@@ -914,8 +948,7 @@ def eval_burst_rules(rules: list[dict], history: deque, now: float,
             vals = [s["agg"] for s in win if s.get("agg") is not None]
             if not vals:
                 continue
-            thr = (rule["value"] if "value" in rule and rule["value"]
-                   else rule["per_core"] / ncpu)
+            thr = rule["value"] / ncpu if rule["per_core"] else rule["value"]
             avg = sum(vals) / len(vals)
             if avg > thr:
                 matches.append({**rule, "match_text": (
@@ -1091,14 +1124,14 @@ class Manager:
 
     def over_exit(self, rule: dict, now: float) -> float | None:
         """Recent average over the rule's exit window when it is above the
-        rule's exit_average (sustained work, not a blip); None otherwise."""
+        rule's exit_average_above (sustained work, not a blip); None otherwise."""
         vals = [s["agg"] for s in self.history
                 if s.get("agg") is not None
-                and now - rule.get("over_seconds", 3.0) <= s["t"] <= now]
+                and now - rule["exit_seconds"] <= s["t"] <= now]
         if len(vals) < 2:
             return None
         avg = sum(vals) / len(vals)
-        return avg if avg >= rule["exit_average"] else None
+        return avg if avg >= rule["exit_average_above"] else None
 
     # ------------------------------------------------------------------
     def decide(self, now: float, tmax: int | None, idle_ms: int | None,
@@ -1197,7 +1230,7 @@ class Manager:
         # -- shift rules ---------------------------------------------------
         # Each rule holds a small state: once it arms, it keeps proposing
         # its cap until a burst, a user wake, or SUSTAINED usage above its
-        # exit_average un-arms it.  A single busy blip can neither start
+        # exit_average_above un-arms it.  A single busy blip can neither start
         # nor end a limitation, which is what killed the flip-flopping.
         usage_cap: int | None = None
         if bursts:
@@ -1221,7 +1254,7 @@ class Manager:
                                       "event": "disarmed", "rule": i,
                                       "cap": r["cap"]})
                     continue
-                if i in self.armed and r["exit_average"] is None:
+                if i in self.armed and r["exit_average_above"] is None:
                     # No exit guard configured: legacy semantics - the cap
                     # holds only while the full quiet window still matches.
                     if i in entry_idx:
@@ -1235,15 +1268,16 @@ class Manager:
                         self.armed.discard(i)
                         self.reset_t = now   # re-entry needs a full window
                         self.vprint(f"usage cap lifted: avg over last "
-                                    f"{r['over_seconds']:g}s >= "
-                                    f"{r['exit_average']:g}%")
+                                    f"{r['exit_seconds']:g}s >= "
+                                    f"{r['exit_average_above']:g}%")
                         self.jsonlog({"typ": "shift", "t": round(now, 3),
                                       "event": "disarmed", "rule": i,
                                       "cap": r["cap"]})
                         lift_texts.append(
-                            f"{r['name']} lifted: {r['over_seconds']:g}s avg "
-                            f"{avg:.1f}% >= exit {r['exit_average']:g}%")
-                if i in self.armed and r["exit_average"] is not None:
+                            f"{r['name']} lifted: {r['exit_seconds']:g}s avg "
+                            f"{avg:.1f}% >= exit "
+                            f"{r['exit_average_above']:g}%")
+                if i in self.armed and r["exit_average_above"] is not None:
                     usage_cap = (r["cap"] if usage_cap is None
                                  else min(usage_cap, r["cap"]))
                 elif i not in self.armed and i in entry_idx:
@@ -1274,12 +1308,12 @@ class Manager:
                 if not win:
                     continue
                 avg = sum(win) / len(win)
-                if r["exit_average"] is not None:
+                if r["exit_average_above"] is not None:
                     hold_texts.append(
                         f"{r['name']} holds: {r['seconds']:.0f}s avg "
                         f"{avg:.1f}% < {r['avg_below']:g}% (exit needs "
-                        f"{r['over_seconds']:g}s avg >= "
-                        f"{r['exit_average']:g}%)")
+                        f"{r['exit_seconds']:g}s avg >= "
+                        f"{r['exit_average_above']:g}%)")
                 else:
                     hold_texts.append(
                         f"{r['name']} holds: {r['seconds']:.0f}s avg "
@@ -1463,8 +1497,8 @@ def print_cores(cfg_path: Path):
                       f"for {r['seconds']:.0f}s"
                       f" -> cap {fmt_freq_mhz(r['cap'])}")
             for b in cfg.burst_rules:
-                thr = (f"{b['value']:g}%" if "value" in b and b["value"]
-                       else f"{b['per_core']:g}/ncores")
+                thr = f"{b['value']:g}%" + (" per core (divided by ncores)"
+                                            if b["per_core"] else "")
                 print(f"  burst {b['name']}: {b['type']} > {thr} over "
                       f"{b['seconds']:.0f}s -> boost")
             if cfg.idle_enabled:
