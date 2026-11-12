@@ -43,7 +43,7 @@ Borders (box tables):
     --double-right-cols LIST (e.g. 1,3-4)   --auto-double-bold-cols (preset)
 
 Text:
-    --unwrap-text   --wrap-text (joins first)   --rewrap-text (both, in that order)
+    --unwrap-text   --wrap-text (long lines only)   --rewrap-text (both, in that order)
     Naming one replaces the preset's choice; --no-wrap-text or --no-unwrap-text removes one step.
 
 Output:
@@ -1223,15 +1223,29 @@ def _reflow_paragraph(para: list[str], target: int, wrap_text: bool,
     m = _LIST_MARKER_RE.match(first)
     lead = m.group(0) if m and not _is_thematic_break(first) else first[:len(first) - len(first.lstrip())]
     hang = " " * len(lead)
+    if not unwrap_text:  # wrap only: break each long line, keeping the existing line breaks
+        out = []
+        for n, line in enumerate(para):
+            if _width(line) <= target:
+                out.append(line)
+                continue
+            own = lead if n == 0 else line[:len(line) - len(line.lstrip())]
+            tail = "  " if line.endswith("  ") else ""
+            out.extend(_wrap_text(line[len(own):].strip(), target, own, hang if n == 0 else own, tail))
+        return out
     text = " ".join(line.strip() for line in [first[len(lead):]] + para[1:])
     tail = "  " if para[-1].endswith("  ") else ""  # hard line break
-    if unwrap_text:
+    if not wrap_text:
         return [lead + text + tail]
+    return _wrap_text(text, target, lead, hang, tail)
+
+
+def _wrap_text(text: str, target: int, lead: str, hang: str, tail: str) -> list[str]:
     out = list(wrap(text, max(1, target - len(lead)))) or [""]  # copy: wrap() is cached
-    # a wrapped line must not start a new block (list item, heading, quote ...), so pull its first word up
+    # a wrapped line must not start a new block (list item, heading, quote ...), even as a lone "-" or "1.", so pull its first word up
     k = 1
     while k < len(out):
-        if _starts_block(out[k]):
+        if _starts_block(out[k]) or _starts_block(out[k] + " x"):
             first, _, rest = out[k].partition(" ")
             out[k - 1] += " " + first
             if rest:
@@ -1693,7 +1707,7 @@ def main(argv=None) -> int:
                            help="join text paragraph lines into single lines "
                                 "(box tables are left intact)")
     text_opts.add_argument("--wrap-text", action=_BoolOp, default=None,
-                           help="reflow text paragraphs to target width, joining their lines first "
+                           help="break text lines wider than target width, keeping existing line breaks "
                                 "(GFM paragraph rules; box tables are left intact)")
     text_opts.add_argument("--rewrap-text", action=_Op, const=True, default=None,
                            help="--unwrap-text then --wrap-text (default for --polish)")
@@ -1737,7 +1751,7 @@ def main(argv=None) -> int:
     tables, pad, wrap, border = settings.tables, settings.pad, settings.wrap, settings.border
     text_steps = settings.text_steps if settings.steps_named or not args.undo else set()
     wrap_text = "wrap" in text_steps
-    unwrap = text_steps == {"unwrap"}  # wrapping joins the lines anyway
+    unwrap = "unwrap" in text_steps
     auto_undo = tables if settings.auto_undo is None else settings.auto_undo
 
     global _KEEP_LINKS, _SPLIT_PENALTY
@@ -1849,6 +1863,7 @@ EXAMPLE_TEXT = ("A paragraph that an editor\nhard-wrapped at a narrow\nwidth, lo
 # (title, options, input); input "pasted" is a polished table and paragraph, as copied from a terminal
 TEXT_EXAMPLES = [
     ("the sample text", None, "text"), ("--unwrap-text", "--unwrap-text", "text"),
+    ("--wrap-text -C 20", "--wrap-text -C 20", "text"),
     ("--rewrap-text -C 50", "--rewrap-text -C 50", "text"),
     ("pasted from a terminal", None, "pasted"), ("--undo --unwrap-text (of that)", "--undo --unwrap-text", "pasted"),
 ]
