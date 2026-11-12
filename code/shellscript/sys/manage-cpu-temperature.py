@@ -198,6 +198,22 @@ seconds = 2
 # per_core = true         # meaning: threshold = 95 / number-of-cores
 # seconds = 2
 
+# --- Activities: temporarily lift the low restrictions ----------------------
+# An activity is active while one of its processes is running AND using at
+# least min_cpu_percent of one core - a player left open but paused sits
+# at ~0% and does not count.  While an activity is active, shift rules and
+# temperature steps are SUPPRESSED, unless they list the activity in their
+# cannot_be_suppressed_by.  Burst rules always apply.
+[[activity_rule]]
+enabled = true
+name = "video-watching"
+processes = ["mplayer", "mpv", "smplayer"]   # matched inside /proc/<pid>/comm
+min_cpu_percent = 5.0    # percent of one core (of full speed)
+
+# Exempting a rule: e.g. keep the calm temperature step limiting during a
+# film, or keep a shift rule working - on the rule or step, write:
+#   cannot_be_suppressed_by = ["video-watching"]
+
 # --- Idle gate (optional AND-condition for shift rules) ---------------------
 # If enabled, shift rules additionally require the user to have been idle
 # for at least this many seconds, and touching the mouse/keyboard exits
@@ -236,6 +252,78 @@ def fmt_freq_mhz(mhz: int) -> str:
 
 def median(vals: list) -> float:
     return statistics.median(vals)
+
+
+class ProcessActivitySampler:
+    """Detects configured activities by watching for their processes.
+
+    A process matches when its name (from /proc/<pid>/comm) contains one
+    of the activity's patterns.  An activity is ACTIVE while its matched
+    processes together use at least min_cpu_percent of one CPU core
+    (per-process busy-tick deltas) - so a player left open but paused,
+    burning ~0% CPU, does not count as watching a video.
+    """
+
+    def __init__(self):
+        self.prev_ticks: dict[int, tuple[int, int]] = {}  # pid -> (total, starttime)
+        self.clk = os.sysconf("SC_CLK_TCK") or 100
+
+    @staticmethod
+    def _scan_running(patterns: set[str]) -> dict[int, str]:
+        """pid -> which pattern matched, for processes running right now."""
+        out: dict[int, str] = {}
+        for d in Path("/proc").glob("[0-9]*"):
+            try:
+                comm = (d / "comm").read_text().strip().lower()
+            except OSError:
+                continue   # process vanished, or not ours to read
+            for pat in patterns:
+                if pat in comm:
+                    out[int(d.name)] = pat
+                    break
+        return out
+
+    @staticmethod
+    def _pid_ticks(pid: int) -> tuple[int, int] | None:
+        """(utime + stime, starttime) for a pid, or None."""
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as f:
+                line = f.read().decode()
+            rest = line[line.rfind(")") + 1:].split()
+            return int(rest[11]) + int(rest[12]), int(rest[19])
+        except (OSError, IndexError, ValueError):
+            return None
+
+    def sample(self, activity_rules: list[dict], interval: float) -> list[str]:
+        """Names of activities that are active right now."""
+        if not activity_rules:
+            self.prev_ticks = {}
+            return []
+        patterns = {p for a in activity_rules for p in a["processes"]}
+        matched = self._scan_running(patterns)
+
+        cur_ticks: dict[int, tuple[int, int]] = {}
+        busy_by_pid: dict[int, float] = {}
+        for pid in matched:
+            ticks = self._pid_ticks(pid)
+            if ticks is None:
+                continue
+            cur_ticks[pid] = ticks
+            prev = self.prev_ticks.get(pid)
+            if prev and prev[1] == ticks[1] and interval > 0:
+                dt = (ticks[0] - prev[0]) / self.clk   # seconds of CPU time
+                busy_by_pid[pid] = dt / interval * 100.0
+
+        self.prev_ticks = cur_ticks
+
+        active = []
+        for a in activity_rules:
+            pats = set(a["processes"])
+            total = sum(pct for pid, pct in busy_by_pid.items()
+                        if matched[pid] in pats)
+            if total >= a["min_cpu_percent"]:
+                active.append(a["name"])
+        return active
 
 
 def state_name(cap: int | None, src: str | None) -> str:
@@ -323,15 +411,18 @@ class Config:
 
     # -- keys we know about, for validation warnings --------------------
     KNOWN_TOP = {"sampling_seconds", "ignore_on_ac", "logging", "log_path",
-                 "temperature", "shift_rule", "burst_rule", "idle", "apply"}
+                 "temperature", "shift_rule", "burst_rule", "activity_rule",
+                 "idle", "apply"}
     KNOWN = {
         "temperature": {"sensor", "smoothing_samples", "min_dwell_seconds",
                         "ignore_on_ac"},
         "temperature.step": {"enabled", "enter_temp", "exit_temp", "cap_mhz",
-                             "ignore_on_ac", "name"},
+                             "ignore_on_ac", "name",
+                             "cannot_be_suppressed_by"},
         "shift_rule": {"enabled", "avg_usage_below", "seconds", "cap_mhz",
                        "exit_average_above", "exit_seconds", "name",
-                       "ignore_on_ac"},
+                       "ignore_on_ac", "cannot_be_suppressed_by"},
+        "activity_rule": {"enabled", "name", "processes", "min_cpu_percent"},
         "burst_rule": {"enabled", "name", "ignore_on_ac", "seconds",
                        "per_core", "cpu_average_above",
                        "busiest_core_always_above",
@@ -381,6 +472,31 @@ class Config:
         self.temp_smooth = max(1, int(temp.get("smoothing_samples", 3)))
         self.temp_min_dwell = max(0.0, float(temp.get("min_dwell_seconds", 0.0)))
 
+        # Activity rules ---------------------------------------------------
+        # While an activity is active (e.g. a video playing), criteria are
+        # suppressed unless they list the activity in their
+        # cannot_be_suppressed_by.
+        self.activity_rules = []
+        for rule in self.raw.get("activity_rule", []):
+            for k in rule:
+                if k not in self.KNOWN["activity_rule"]:
+                    self.warnings.append("[[activity_rule]]: unknown key " + repr(k))
+            name = str(rule.get("name", "activity"))
+            procs = [str(p).lower() for p in rule.get("processes", [])]
+            if not procs:
+                self.warnings.append(
+                    f"[[activity_rule]] {name!r} has no 'processes' to "
+                    f"match; rule ignored")
+                continue
+            if not rule.get("enabled", True):
+                continue
+            self.activity_rules.append({
+                "name": name,
+                "processes": procs,
+                "min_cpu_percent": max(0.0, float(rule.get("min_cpu_percent", 5.0))),
+            })
+        self.activity_names = {a["name"] for a in self.activity_rules}
+
         temp_steps = []
         for step in temp.get("step", []):
             missing = {"enter_temp", "exit_temp", "cap_mhz"} - set(step)
@@ -397,6 +513,8 @@ class Config:
                     "exit": float(step["exit_temp"]),
                     "cap": int(step["cap_mhz"]),
                     "ignore_on_ac": bool(step.get("ignore_on_ac", False)),
+                    "protected_from": {
+                        str(a).lower() for a in step.get("cannot_be_suppressed_by", [])},
                 })
         # Escalation order: coolest enter first.
         temp_steps.sort(key=lambda s: (s["enter"], s["cap"]))
@@ -406,6 +524,12 @@ class Config:
                     f"[[temperature.step]] enter {s['enter']:g} < exit "
                     f"{s['exit']:g}: this state can never engage in a "
                     f"meaningful way (did you mean swap them?)")
+            unknown = s["protected_from"] - self.activity_names
+            if unknown:
+                self.warnings.append(
+                    f"[[temperature.step]] {s.get('name') or '?'}: "
+                    f"cannot_be_suppressed_by names unknown activities "
+                    f"{sorted(unknown)} (defined: {sorted(self.activity_names)})")
         self.temp_steps = temp_steps
         self.temp_steps_key = tuple(sorted((s["enter"], s["exit"], s["cap"]) for s in temp_steps))
 
@@ -440,6 +564,8 @@ class Config:
                 shift_rules.append({
                     "name": str(rule.get("name", f"{rule['cap_mhz']}MHz")),
                     "ignore_on_ac": bool(rule.get("ignore_on_ac", False)),
+                    "protected_from": {
+                        str(a).lower() for a in rule.get("cannot_be_suppressed_by", [])},
                     "avg_below": float(rule["avg_usage_below"]),
                     "seconds": float(rule["seconds"]),
                     "cap": int(rule["cap_mhz"]),
@@ -447,6 +573,13 @@ class Config:
                     "exit_seconds": float(rule.get("exit_seconds", 3.0)),
                 })
         self.shift_rules = shift_rules
+        for r in shift_rules:
+            unknown = r["protected_from"] - self.activity_names
+            if unknown:
+                self.warnings.append(
+                    f"[[shift_rule]] {r['name']}: cannot_be_suppressed_by "
+                    f"names unknown activities {sorted(unknown)} "
+                    f"(defined: {sorted(self.activity_names)})")
 
         # Burst rules ------------------------------------------------------
         # The threshold key IS the type: exactly one of cpu_average_above /
@@ -1007,6 +1140,7 @@ class Manager:
         # gate criterion is disabled (plain xprintidle runner):
         self.idle_logger = IdleReader("xprintidle")
         self.fan = FanReader()
+        self.activity_sampler = ProcessActivitySampler()
 
         self.history = deque(maxlen=MAX_HISTORY_SAMPLES)
         self.reset_t = 0.0   # samples older than this cannot arm shift rules
@@ -1135,7 +1269,7 @@ class Manager:
 
     # ------------------------------------------------------------------
     def decide(self, now: float, tmax: int | None, idle_ms: int | None,
-               ac: bool | None):
+               ac: bool | None, activities: list[str]):
         """The heart: propose caps from every criterion, pick the lowest,
         and assemble an English reason for everything that mattered."""
         temp_state = self.temp_machine.name()
@@ -1149,24 +1283,39 @@ class Manager:
             self.last_reasons = ["on AC power: managing disabled (config)"]
             return None, "on_ac", temp_state, None
 
-        # Per-criterion/per-rule AC gating: anything flagged ignore_on_ac
-        # sleeps while ON AC (ac is None when there is no battery info -
-        # that counts as active).  The temperature machine only escalates
-        # through steps active for the current plug state, and is rebuilt
-        # whenever that composition changes (plug/unplug, config reload) -
+        # Per-criterion/per-rule gating.
+        # 1) AC: anything flagged ignore_on_ac sleeps while ON AC (ac is
+        #    None when there is no battery info - that counts as active).
+        # 2) Activities: while an activity is active (e.g. a video
+        #    playing), rules and temp steps are suppressed UNLESS they list
+        #    that activity in their cannot_be_suppressed_by.
+        # The temperature machine is rebuilt whenever its active step
+        # composition changes (plug, activity start/stop, config reload) -
         # it re-reaches the right depth within a sample or two.
-        skip_rules: set[int] = {
-            i for i, r in enumerate(self.cfg.shift_rules)
-            if ac and r["ignore_on_ac"]}
+        skip_reasons: dict[int, str] = {}
+        for i, r in enumerate(self.cfg.shift_rules):
+            reasons = []
+            if ac and r["ignore_on_ac"]:
+                reasons.append("on AC power")
+            hit = [a for a in activities
+                   if a not in r["protected_from"]]
+            if hit:
+                reasons.append(f"{', '.join(hit)} active")
+            if reasons:
+                skip_reasons[i] = "; ".join(reasons)
+        skip_rules = set(skip_reasons)
         active_temp_steps = [
             s for s in self.cfg.temp_steps
-            if not (ac and (s["ignore_on_ac"] or self.cfg.temp_ignore_on_ac))]
+            if not (ac and (s["ignore_on_ac"] or self.cfg.temp_ignore_on_ac))
+            and not [a for a in activities
+                     if a not in s["protected_from"]]]
         temp_key = tuple((s["enter"], s["exit"], s["cap"], s.get("name") or "")
                          for s in active_temp_steps)
         if temp_key != self.temp_machine.steps_key:
             self.temp_machine = TempMachine(active_temp_steps)
-            self.vprint("active temperature steps changed (AC state/config); "
-                        "temp state reset")
+            why = f" (activities: {', '.join(activities)})" if activities else ""
+            self.vprint(f"active temperature steps changed (AC state/activities"
+                        f"{why}/config); temp state reset")
 
         # Sensor smoothing: median of the last N samples' hottest core,
         # so one blip - hot or cool - cannot flap the state machine.
@@ -1244,12 +1393,14 @@ class Manager:
                          if any(m is rr for m in entry)}
             for i, r in enumerate(self.cfg.shift_rules):
                 if i in skip_rules:
-                    # ignore_on_ac: this rule sleeps while on AC; if it was
-                    # holding a cap from before, lift it with an explanation.
+                    # ignore_on_ac or an active activity this rule does not
+                    # exempt itself from: it sleeps now, and if it was
+                    # holding a cap from before, lift it with an
+                    # explanation.
                     if i in self.armed:
                         self.armed.discard(i)
                         lift_texts.append(
-                            f"on AC power: {r['name']} disabled")
+                            f"{r['name']} disabled ({skip_reasons[i]})")
                         self.jsonlog({"typ": "shift", "t": round(now, 3),
                                       "event": "disarmed", "rule": i,
                                       "cap": r["cap"]})
@@ -1366,6 +1517,8 @@ class Manager:
             ac = on_ac_power()
             fan = self.fan.read()
             temp_vals = self.temps.read()
+            activities = self.activity_sampler.sample(
+                self.cfg.activity_rules, self.cfg.sampling)
 
             rec_t = time.time()
             sample = {
@@ -1378,11 +1531,12 @@ class Manager:
                 "idle": idle_ms,
                 "ac": ac,
                 "fan": fan,
+                "activities": activities,
             }
             self.history.append(sample)
 
             cap, src, temp_state, smooth_temp = self.decide(
-                rec_t, sample["tmax"], idle_ms, ac)
+                rec_t, sample["tmax"], idle_ms, ac, activities)
             src_logged = src if src else "boost"
             new_state = state_name(cap, src_logged)
             sample["cap"] = cap
@@ -1421,6 +1575,8 @@ class Manager:
             pay.append(f"{k}={v if v is None else v!r}")
         agg = sample.get("agg")
         pay.append(f"agg={agg if agg is None else f'{agg:.1f}%'}")
+        if sample.get("activities"):
+            pay.append(f"activities={sample['activities']!r}")
         if sample.get("temp") is not None:
             pay.append(f"tmax={sample.get('tmax')}C")
         if sample.get("idle") is not None:
