@@ -621,7 +621,7 @@ def strategy_smart(cells, mins, sats, budget, beam_width=64):
 
     finals = [st for states in buckets.values() for st in states]
     h_min = min(st[3] for st in finals)  # from the same beam, so approximate
-    best = min((st for st in finals if st[3] <= h_min * 1.25), key=lambda st: (st[3] + P * st[4], st[4], -st[0]))
+    best = min((st for st in finals if st[3] <= max(h_min * 1.25, h_min + 1)), key=lambda st: (st[3] + P * st[4], st[4], -st[0]))
     widths = list(best[1])
     # distribute leftover width up to each column's saturated width
     rem = budget - sum(widths)
@@ -669,14 +669,14 @@ _NUMBER_RE = re.compile(r"^[~≈±+−-]?[$£€]?\d[\d,._:/–-]*%?$")
 
 @lru_cache(maxsize=None)
 def _word_split_cost(word: str, w: int) -> float:
-    """Cost of hard-breaking one word at width w: per extra piece, more when the shortest piece is short, double for
+    """Cost of hard-breaking one word at width w: per extra piece, more when the shortest piece is short; 2 for
     numbers."""
     pieces = _wrap_cell(word, w)
     if len(pieces) < 2:
         return 0.0
     shortest = min(len(_strip_markup(piece.rstrip("-"))) for piece in pieces)
     f = 1.0 if shortest <= 3 else 0.5 if shortest <= 6 else 0.25
-    return (len(pieces) - 1) * f * (2 if _NUMBER_RE.match(_strip_markup(word)) else 1)
+    return (len(pieces) - 1) * (2.0 if _NUMBER_RE.match(_strip_markup(word)) else f)
 
 
 def _strip_markup(s: str) -> str:
@@ -1650,7 +1650,7 @@ def main(argv=None) -> int:
                         help="beam width for the smart search (default: 64)")
     layout.add_argument("--split-penalty", type=float, default=1.0, metavar="N",
                         help="how many lines a split word must save to be worth splitting: each extra piece costs N "
-                             "lines, less when its pieces are long, double for numbers; at most 25%% taller "
+                             "lines, less when its pieces are long, 2N for numbers; at most 25%% (or 1 line) taller "
                              "(0-3, default 1; 0 = only break ties; smart strategy)")
     layout.add_argument("--min-col-width", type=int, default=2,
                         help="minimum column width (default: 2)")
