@@ -959,6 +959,10 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
     floors = [max(_widest_cluster(c) for c in col) for col in cells]
     floors = [min(f + 1, sats[j]) if f >= 2 else f for j, f in enumerate(floors)]
     mins = [max(1, min(min_col_width, sats[j]), floors[j]) for j in range(n)]
+    delim_marks = marks if border == "gfm" and not style.alignment_marks else aligns
+    for j in range(n):
+        if border == "gfm" and delim_marks[j] == "center" and sats[j] >= 2:  # room for its `:-:` delimiter
+            sats[j], floors[j], mins[j] = max(sats[j], 3), max(floors[j], 3), max(mins[j], 3)
 
     padding = 1 if pad else 0
 
@@ -993,7 +997,7 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
 
     if border == "gfm":
         return render_gfm(cells, widths, aligns, padding, color, eq_after=eq_after,
-                          delim_char="=" if delim_eq else "-", marks=None if style.alignment_marks else marks)
+                          delim_char="=" if delim_eq else "-", marks=delim_marks)
     head_h, head_v, above, below = style.header
     outer_h, outer_v = ("none", "none") if border == "none" else style.outer  # a box with every line left out
     inner_h, inner_v = ("none", "none") if border == "none" else style.inner
