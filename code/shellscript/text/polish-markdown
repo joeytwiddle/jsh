@@ -665,7 +665,7 @@ def _column_split_penalty(column, w: int) -> float:
     return sum(_word_split_cost(word, w) for cell in column for word in cell.split() if _width(word) > w)
 
 
-_NUMBER_RE = re.compile(r"^[~≈±+−-]?[$£€]?\d[\d,._:/–-]*%?$")
+_SPLIT_NUMBER_RE = re.compile(r"^[~≈±+−-]?[$£€]?\d[\d,._:/–-]*%?$")
 
 
 @lru_cache(maxsize=None)
@@ -677,7 +677,7 @@ def _word_split_cost(word: str, w: int) -> float:
         return 0.0
     shortest = min(len(_strip_markup(piece.rstrip("-"))) for piece in pieces)
     f = 1.0 if shortest <= 3 else 0.5 if shortest <= 6 else 0.25
-    return (len(pieces) - 1) * (2.0 if _NUMBER_RE.match(_strip_markup(word)) else f)
+    return (len(pieces) - 1) * (2.0 if _SPLIT_NUMBER_RE.match(_strip_markup(word)) else f)
 
 
 def _strip_markup(s: str) -> str:
