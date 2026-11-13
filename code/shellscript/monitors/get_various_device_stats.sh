@@ -14,6 +14,43 @@ case "$OSTYPE/$HOSTTYPE" in
         ;;
 esac
 
+# Results are cached for 15 seconds, because a tmux status bar runs this once
+# per attached client every status-interval. Called without --uncached, print
+# the cached output if it is still fresh; otherwise refresh the cache by
+# rerunning this script with --uncached.
+# ADD_LEADING_SPACE is cleared for the rerun so the cache holds one canonical
+# form, and is re-applied to the printed output afterwards.
+
+cache_seconds=15
+
+if [ "$1" != --uncached ]; then
+    cache_dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp/user-${UID:-$(id -u)}}}/get_various_device_stats"
+    cache_file="$cache_dir/stats"
+    now="${EPOCHSECONDS:-$(date +%s)}"
+    output=""
+    if [ -f "$cache_file" ] && { read -r cached_at && IFS= read -r cached_output; } < "$cache_file" && [ "$((now - cached_at))" -lt "$cache_seconds" ]
+    then output="$cached_output"
+    fi
+    # Cache missing, stale, or empty: refresh it by rerunning this script
+    # uncached. Clear ADD_LEADING_SPACE so the cache holds one canonical form.
+    if [ -z "$output" ]; then
+        output=$(ADD_LEADING_SPACE='' "$0" --uncached)
+        mkdir -p "$cache_dir" 2>/dev/null
+        chmod 700 "$cache_dir" 2>/dev/null
+        if [ -n "$output" ]
+        then
+            cache_tmp="$cache_file.$$"
+            printf '%s\n%s\n' "$now" "$output" > "$cache_tmp" 2>/dev/null && mv "$cache_tmp" "$cache_file" || rm -f "$cache_tmp"
+        fi
+    fi
+    [ -n "$output" ] || exit 0
+    if [ -n "$ADD_LEADING_SPACE" ]
+    then printf ' %s\n' "$output"
+    else printf '%s\n' "$output"
+    fi
+    exit 0
+fi
+
 out=""
 add() {
     [ -n "$1" ] || return 0
