@@ -27,7 +27,7 @@ Border shortcuts (each only sets --border-style-* options):
     --minimalist-borders   --minimalist-flat-borders   --simple-borders   --rounded-corners   --no-rounded-corners
 
 Tables, layout:
-    --pad-table-columns   --cell-margin {auto,no,yes,0,1,2} (spaces beside the borders)
+    --pad-table-cells   --cell-margin {auto,no,yes,0,1,2} (spaces beside the borders)
     --wrap-table-cells   --rewrap-table-cells (--auto-undo, then wrap)   --wrap-links (--polish)
     -s, --strategy {naive,weighted,nuanced,smart}   --beam-width N   --split-penalty N   --min-col-width N
     --auto-undo         convert box tables back to Markdown before re-polishing them
@@ -730,6 +730,7 @@ class TableStyle:
     auto_bold_cols: bool = True
     auto_align_numbers: bool = True
     alignment_marks: bool = False
+    fill_cells: bool = True  # pipe tables only: box tables always fill their cells
 
 
 _WEIGHTS = {"none": 0, "single": 1, "thick": 2, "double": 3}
@@ -786,9 +787,11 @@ def _box_v(border: str, style: str) -> str:
     return {"single": "\u2502", "double": "\u2551", "thick": "\u2503"}[style]
 
 
-def render_gfm(cells, widths, aligns, margin, color, wrap_cells=True, eq_after=(), delim_char="-", marks=None):
+def render_gfm(cells, widths, aligns, margin, color, wrap_cells=True, eq_after=(), delim_char="-", marks=None,
+               fill=True):
     """eq_after: data-row indices (0 = header) followed by a `===` separator row. marks: the delimiter row's own
-    alignments (default `aligns`), so a column aligned by its numbers keeps its colon-free delimiter."""
+    alignments (default `aligns`), so a column aligned by its numbers keeps its colon-free delimiter. fill: pad each
+    cell to its column's width; without it, the delimiter row takes the shortest form."""
     n = len(cells)
     rows = len(cells[0])
     out: list[str] = []
@@ -803,17 +806,19 @@ def render_gfm(cells, widths, aligns, margin, color, wrap_cells=True, eq_after=(
         h = max((len(w) for w in wrapped), default=1)
         for k in range(h):
             segs = [wrapped[j][k] if k < len(wrapped[j]) else "" for j in range(n)]
-            out.append("|" + "".join(style(pad + cell + pad) + "|" for cell in _fit_row(segs, widths, aligns)))
+            segs = _fit_row(segs, widths, aligns) if fill else segs
+            out.append("|" + "".join(style(pad + cell + pad) + "|" for cell in segs))
 
     def emit_equals():
-        out.append(dim("|" + "|".join(pad + "=" * widths[j] + pad for j in range(n)) + "|"))
+        out.append(dim("|" + "|".join(pad + "=" * (widths[j] if fill else 3) + pad for j in range(n)) + "|"))
 
     header_wrapped = [_w(cells[j][0], widths[j]) for j in range(n)]
     body_wrapped = [[_w(cells[j][r], widths[j]) for j in range(n)] for r in range(1, rows)]
     emit_row(header_wrapped, bold)
     # Width-1 special case: use '-' delimeter instead of the usual ':-'
     out.append(dim("|" + "|".join(
-        pad + ((delim_char if widths[j] == 1 else _dashes(widths[j], (marks or aligns)[j], delim_char))) + pad
+        pad + (_dashes(3, (marks or aligns)[j], delim_char) if not fill else delim_char if widths[j] == 1
+               else _dashes(widths[j], (marks or aligns)[j], delim_char)) + pad
         for j in range(n)) + "|"))
     if 0 in eq_after:
         emit_equals()
@@ -963,7 +968,7 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
     mins = [max(1, min(min_col_width, sats[j]), floors[j]) for j in range(n)]
     delim_marks = marks if border == "gfm" and not style.alignment_marks else aligns
     for j in range(n):
-        if border == "gfm" and delim_marks[j] == "center" and sats[j] >= 2:  # room for its `:-:` delimiter
+        if border == "gfm" and style.fill_cells and delim_marks[j] == "center" and sats[j] >= 2:  # room for its `:-:` delimiter
             sats[j], floors[j], mins[j] = max(sats[j], 3), max(floors[j], 3), max(mins[j], 3)
 
     if margin is None:
@@ -1002,7 +1007,8 @@ def reformat_block(block: list[str], target: int, strategy: str, beam_width: int
 
     if border == "gfm":
         return render_gfm(cells, widths, aligns, margin, color, eq_after=eq_after,
-                          delim_char="=" if delim_eq else "-", marks=delim_marks)
+                          delim_char="=" if delim_eq else "-", marks=delim_marks,
+                          fill=style.fill_cells)
     head_h, head_v, above, below = style.header
     outer_h, outer_v = ("none", "none") if border == "none" else style.outer  # a box with every line left out
     inner_h, inner_v = ("none", "none") if border == "none" else style.inner
@@ -1450,10 +1456,10 @@ def _box_block_end(lines, i):
     return j
 
 
-def _render_standard(cells, eq_after, margin):
+def _render_standard(cells, eq_after, margin, fill):
     n = len(cells)
     widths = [max(1, max(_width(c) for c in col)) for col in cells]
-    return render_gfm(cells, widths, ["auto"] * n, margin, False, wrap_cells=False, eq_after=eq_after)
+    return render_gfm(cells, widths, ["auto"] * n, margin, False, wrap_cells=False, eq_after=eq_after, fill=fill)
 
 
 def process_undo(text, target=80, wrap_text=False, unwrap_text=False, style=TableStyle(), kinds=None, margin="auto"):
@@ -1485,7 +1491,7 @@ def process_undo(text, target=80, wrap_text=False, unwrap_text=False, style=Tabl
                 if kinds is not None:
                     kinds[len(out)] = "line" if _is_top_border(line) == "\u2502" else "ascii"
                 cells, eq_after, own = parsed
-                out.extend(_render_standard(cells, eq_after, own if margin == "auto" else margin))
+                out.extend(_render_standard(cells, eq_after, own if margin == "auto" else margin, style.fill_cells))
                 i = j
                 continue
         if wrap_text or unwrap_text:
@@ -1637,9 +1643,9 @@ def main(argv=None) -> int:
                               "(the default, unless an option not marked [tuning] is given)")
     presets.add_argument("--no-polish", "--reset", dest="preset", action=_Op, const="none",
                          help="change nothing: tables are still recognised, so text options skip them. Any table "
-                              "option then formats tables, from no padding, no wrapping and GFM borders")
+                              "option then formats tables, from unpadded cells, no wrapping and GFM borders")
     presets.add_argument("--pad", dest="preset", action=_Op, const="pad",
-                         help="padding on, wrapping off, gfm borders; "
+                         help="cells padded to line up, wrapping off, gfm borders; "
                               "produces legal markdown")
 
     shortcuts = parser.add_argument_group(
@@ -1661,9 +1667,9 @@ def main(argv=None) -> int:
                            help="square outer corners (the default)")
 
     layout = parser.add_argument_group("tables: layout")
-    layout.add_argument("--pad-table-columns", action=_BoolOp,
-                        default=None,
-                        help="force column padding on or off")
+    layout.add_argument("--pad-table-cells", action=_BoolOp, default=None,
+                        help="fill each cell to its column's width, lining the columns up (pipe tables; box tables "
+                             "always do; on in presets and for --undo)")
     layout.add_argument("--cell-margin", type=_choice("auto", "no", "yes", "0", "1", "2"), default=None,
                         metavar="{auto,no,yes,0,1,2}",
                         help="spaces between a cell's text and the borders beside it; auto: as many as the source "
@@ -1781,13 +1787,12 @@ def main(argv=None) -> int:
     for dest, value in args.ops or ():
         settings.apply(dest, value)
     preset = settings.name
-    tables, pad, wrap, border = settings.tables, settings.pad, settings.wrap, settings.border
+    tables, wrap, border = settings.tables, settings.wrap, settings.border
     text_steps = settings.text_steps if settings.steps_named or not args.undo else set()
     wrap_text = "wrap" in text_steps
     unwrap = "unwrap" in text_steps
     auto_undo = tables if settings.auto_undo is None else settings.auto_undo
     margin = {"no": 0, "yes": 1, "0": 0, "1": 1, "2": 2}.get(args.cell_margin, args.cell_margin)  # None: default
-    table_margin = 0 if margin is None and not pad else margin
     undo_margin = "auto" if margin is None else margin
 
     global _KEEP_LINKS, _SPLIT_PENALTY
@@ -1821,7 +1826,7 @@ def main(argv=None) -> int:
     style_defaults = TableStyle() if preset != "none" else TableStyle(header=(None, None, None, "single"),
                                                                        auto_bold_cols=False)
     table_settings = {"equals_rows": settings.equals_rows, "auto_align_numbers": settings.auto_align_numbers,
-                      "alignment_marks": settings.alignment_marks}
+                      "alignment_marks": settings.alignment_marks, "fill_cells": settings.pad}
     style = _table_style(args, style_defaults, table_settings)
     # tables being read back were most likely drawn with the defaults, so options not given take those
     named = {_SETTING_DESTS[dest] for dest, _ in args.ops or () if dest in _SETTING_DESTS}
@@ -1836,7 +1841,7 @@ def main(argv=None) -> int:
             text = process_undo(text, target, False, False, read_style, kinds, undo_margin)
         result = process(text, target, args.strategy, args.beam_width,
                          args.min_col_width, args.debug, border, own_color,
-                         table_margin, wrap, wrap_text, unwrap, style, tables, kinds)
+                         margin, wrap, wrap_text, unwrap, style, tables, kinds)
     if eol != "\n":
         result = result.replace("\n", eol)
     data = result.encode("utf-8", "surrogateescape")
@@ -1852,7 +1857,7 @@ def main(argv=None) -> int:
 DEFAULTS_HELP = """\
 defaults:
   With no options, it runs as --polish, which means:
-    --pad-table-columns --rewrap-table-cells --wrap-links --border line
+    --pad-table-cells --rewrap-table-cells --wrap-links --border line
     --double-equals-rows --auto-double-bold-cols --auto-align-numbers --add-alignment-marks
     --rewrap-text --highlight (when a highlighter is installed and color is on)
   Options are read left to right, and a later one overwrites an earlier one. A preset (--polish, --pad, or
@@ -1907,7 +1912,7 @@ TEXT_EXAMPLES = [
 
 # Options that only tune a value, so passing them keeps the defaults (style_ops: --border-style-* and the shortcuts)
 TUNING_OPTIONS = {"file", "columns", "color", "color_tables", "wrap_links", "debug", "strategy", "beam_width",
-                  "split_penalty", "min_col_width", "cell_margin", "style_ops", "double_right_cols", "auto_double_bold_cols"}
+                  "split_penalty", "min_col_width", "cell_margin", "pad_table_cells", "style_ops", "double_right_cols", "auto_double_bold_cols"}
 
 HIGHLIGHTERS = ("bat", "pygmentize", "highlight")
 
@@ -1954,9 +1959,9 @@ class _Settings:
     def apply(self, dest: str, value) -> None:
         if dest == "preset":
             self.__dict__.update(vars(self.preset(value)))
-        elif dest in ("pad_table_columns", "wrap_table_cells", "rewrap_table_cells", "border"):
+        elif dest in ("pad_table_cells", "wrap_table_cells", "rewrap_table_cells", "border"):
             self.tables = True
-            if dest == "pad_table_columns":
+            if dest == "pad_table_cells":
                 self.pad = value
             elif dest == "border":
                 self.border = BORDERS[value]
@@ -1980,7 +1985,7 @@ _PRESETS = {
                "equals_rows": True, "auto_align_numbers": True, "alignment_marks": True},
 }
 _SETTING_DESTS = {"double_equals_rows": "equals_rows", "auto_align_numbers": "auto_align_numbers",
-                  "add_alignment_marks": "alignment_marks"}
+                  "add_alignment_marks": "alignment_marks", "pad_table_cells": "fill_cells"}
 
 
 def _line_ending(text: str) -> str:
