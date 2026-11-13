@@ -3,7 +3,7 @@ set -e
 
 # Show battery state. With "-mini", a compact form suitable for a tmux
 # status bar, e.g. "87%\2h34m" (discharging), "87%/0h12m" (charging),
-# "Charged" (plugged in and full), or "3%_?" (critically low).
+# "Charged" (plugged in and full, or charge limit reached), or "3%_?" (critically low).
 # Without "-mini", a verbose "percentage state time_to_end" line.
 #
 # On Linux: uses upower.
@@ -117,6 +117,9 @@ linux_stats() {
 		then percentage="${BASH_REMATCH[1]}"
 		fi
 	done <<< "$stats"
+	# A charge limit (e.g. conservation mode) makes upower report pending-charge
+	# indefinitely; normalise it to fully-charged, like darwin_stats does.
+	case "$state" in pending-charge) state=fully-charged ;; esac
 	[ -z "$time_to_end" ] && time_to_end='?'
 
 	if [ "$1" = -mini ]
