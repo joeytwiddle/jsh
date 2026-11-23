@@ -28,9 +28,9 @@ OPTS="-vo gl,xv,x11" ## under gentoo this selects x11 which is slow.  gl sucks f
 # OPTS="$OPTS -ao sdl -zoom -idx"
 OPTS="$OPTS -zoom -idx"  # -vf scale
 OPTS="$OPTS -stop-xscreensaver"
-#OPTS="$OPTS -cache 8192"
+OPTS="$OPTS -cache 8192"
 # Larger cache for sd-card, which can be slow when I am also writing to it
-OPTS="$OPTS -cache 32768"
+#OPTS="$OPTS -cache 32768"
 OPTS="$OPTS -slang eng"
 
 ## When changing speed (with [ and ] or -speed), keep pitch the same
@@ -180,7 +180,9 @@ fi
 [ "$EQ" = moremiddle ] && OPTS="$OPTS -af equalizer=2:3:3:2:1:0:0:0:0:0"
 
 # Reduce the bass if you have too much bass, or want to boost the highs
-[ "$EQ" = moretreble ] && OPTS="$OPTS -af equalizer=-4:-4:-3:-3:-2:-2:-1:-1:0:0" ## Quieter bass
+[ "$EQ" = lessbass ] && OPTS="$OPTS -af equalizer=-4:-4:-3:-3:-2:-2:-1:-1:0:0" ## Quieter bass
+[ "$EQ" = moretreble ] && OPTS="$OPTS -af equalizer=0:0:1:1:2:2:3:3:4:4"
+[ "$EQ" = maxtreble ] && OPTS="$OPTS -af equalizer=0:0:1:2:3:4:5:6:7:7"
 
 # Boost the bass and the middle a lot
 [ "$EQ" = ultrabass ] && OPTS="$OPTS -af equalizer=4:3:2:1:0:-1:-2:-3:-4:-5"
