@@ -4,6 +4,9 @@ set -e
 # jsh-ext-depends-ignore: expand xscreensaver
 # jsh-depends: unj verbosely
 
+[ -z "$MPLAYER" ] && which mpv     >/dev/null 2>&1 && MPLAYER=mpv
+[ -z "$MPLAYER" ] && which mplayer >/dev/null 2>&1 && MPLAYER=mplayer
+
 # Settings I sometimes use in SMPlayer:
 # Options: -lavdopts lowres=0:fast:skiploopfilter=all
 # Audio filters: volnorm,volume=+0dB
@@ -14,6 +17,8 @@ set -e
 	# madplay "$@"; exit
 # fi
 
+if [ "$MPLAYER" = mplayer ]
+then
 OPTS="-vo gl,xv,x11" ## under gentoo this selects x11 which is slow.  gl sucks for me under compiz.  But I prefer it on Manjaro.
 # OPTS="-vo x11" ## No acceleration, always works.  Lets me adjust brightness/contrast.  Works under compiz.  But around 2018 the OSD text started breaking up.
 # OPTS="-vo xv" ## Faster than x11, but does not let me adjust brightness/contrast.
@@ -32,6 +37,7 @@ OPTS="$OPTS -slang eng"
 ## TODO: This breaks the volume filter when enabled.  Perhaps we need to specify both in one -af option...?
 OPTS="$OPTS -af scaletempo"
 ## Likewise it gets lost if EQ sets another -af later.
+fi
 
 while true
 do
@@ -207,17 +213,21 @@ files_array=()
 
 USE_CONTROL_FILE=1
 SHOW_CONTROL_FILE_INFO=
-if [ -n "$USE_CONTROL_FILE" ]
+control_file=/tmp/mplayercontrol."$USER"
+if [ -n "$USE_CONTROL_FILE" ] && [ ! -e "$control_file" ]
 then
-	control_file=/tmp/mplayercontrol."$USER"
 	#control_file="/tmp/mpv_control.${USER}.$(geekdate -fine)"
 	mkfifo "$control_file"
 
-	options_array+=("-input" "file=${control_file}")
+	if [ "$MPLAYER" = mplayer ]
+	then options_array+=("-input" "file=${control_file}")
+	elif [ "$MPLAYER" = mpv ]
+	then options_array+=(-input-ipc-server "file=${control_file}")
+	fi
 
 	trap 'rm -f "$control_file"' SIGINT SIGTERM EXIT
 
-	if [ -n "$SHOW_CONTROL_FILE_INFO" ]
+	if [ -n "$SHOW_CONTROL_FILE_INFO" ] && [ "$MPLAYER" = mplayer ]
 	then
 		echo
 		echo "You can control me via the $control_file fifo, for example:"
@@ -235,17 +245,18 @@ then
 		echo
 		echo "Full docs: http://www.mplayerhq.hu/DOCS/tech/slave.txt"
 		echo
-
-		#echo
-		#echo "You can control me via the $control_file fifo, for example:"
-		#echo
-		#echo "  echo playlist-next | socat - $control_file"
-		#echo
-		#echo "  echo '{ \"command\": [\"get_property\", \"playback-time\"] }' | socat - $control_file"
-		#echo
-		#echo "Docs: https://unix.stackexchange.com/questions/664728/how-can-i-control-mpv-in-command-line"
-		#echo "Docs: https://github.com/mpv-player/mpv/blob/master/DOCS/man/ipc.rst"
-		#echo
+	elif [ -n "$SHOW_CONTROL_FILE_INFO" ] && [ "$MPLAYER" = mpv ]
+	then
+		echo
+		echo "You can control me via the $control_file fifo, for example:"
+		echo
+		echo "  echo playlist-next | socat - $control_file"
+		echo
+		echo "  echo '{ \"command\": [\"get_property\", \"playback-time\"] }' | socat - $control_file"
+		echo
+		echo "Docs: https://unix.stackexchange.com/questions/664728/how-can-i-control-mpv-in-command-line"
+		echo "Docs: https://github.com/mpv-player/mpv/blob/master/DOCS/man/ipc.rst"
+		echo
 	fi
 fi
 
@@ -286,7 +297,6 @@ killall xscreensaver && XSCREENSAVER_WAS_RUNNING=true
 
 [ "$REMEMBER_WINDOW_POSITIONS" ] && wmctrl_store_positions
 
-[ "$MPLAYER" ] || MPLAYER=mplayer
 #verbosely unj $MPLAYER $OPTS $EXTRA_OPTS "$@"
 verbosely unj $MPLAYER $OPTS $EXTRA_OPTS "${options_array[@]}" "${files_array[@]}"
 
