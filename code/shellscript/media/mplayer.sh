@@ -277,6 +277,14 @@ then
 	# Empty the -shuf entry
 	options_array=("${options_array[@]/-shuf/}")
 fi
+
+# Check for -no-sort option
+if [[ " ${options_array[@]} " =~ " -no-sort " ]] || [[ " ${options_array[@]} " =~ " --no-sort " ]]
+then
+	no_sort=true
+	options_array=("${options_array[@]/--no-sort/}")
+	options_array=("${options_array[@]/-no-sort/}")
+fi
 options_array=("${options_array[@]}")
 
 # If there are any folders listed, find the files below them
@@ -284,6 +292,13 @@ options_array=("${options_array[@]}")
 #mapfile -t files_array < <(find "${files_array[@]}" -type f)
 # So if the arg isn't a folder, then we just pass it back as it was
 mapfile -t files_array < <(for arg in "${files_array[@]}"; do if [ -d "$arg" ]; then find "$arg" -type f; else printf "%s\n" "$arg"; fi done)
+
+# Sort numerically and alphabetically in one pass (version sort: numbers take priority over letters).
+# -no-sort keeps the raw find order; -shuf shuffles afterwards instead.
+if [ -z "$no_sort" ] && [ -z "$shuf" ] && [ ${#files_array[@]} -gt 0 ]
+then
+	mapfile -t files_array < <(printf "%s\n" "${files_array[@]}" | sort -V)
+fi
 
 if [ -n "$shuf" ]
 # This approach doesn't work for filenames containing spaces
