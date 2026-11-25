@@ -22,6 +22,17 @@ If no output image is specified, output will be saved in difference.png .
 exit 0
 fi
 
+old_version=1
+if [ -n "$old_version" ]
+then
+    # My transparent diffing below presumably worked on some images, but doesn't seem to work in general, so let's go back to the original version
+    # Produces black for no difference:
+    composite "$image1" "$image2" -compose difference "$outFile"
+    # Just made a mess when I fed them transparent images:
+    #convert "$1" "$2" \( -clone 0 -clone 1 -compose difference -composite -threshold 0 \) -delete 1 -alpha off -compose copy_opacity "$outFile"
+    exit
+fi
+
 # I could not get diffing to work well with transparent images, so let's just make them non-transparent!
 kill_transparency=true
 if [ -n "$kill_transparency" ]
